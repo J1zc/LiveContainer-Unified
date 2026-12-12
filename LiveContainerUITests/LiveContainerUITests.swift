@@ -3,84 +3,129 @@ import XCTest
 
 /// Drives the production LiveContainer UI through XCUITest.
 ///
-/// No app source is linked into this target and no service is replaced: the
-/// tests launch the application built from this same project and interact with
-/// its real views. A startup alert is acknowledged explicitly and recorded,
-/// never accepted as a rendered Home screen.
+/// The suite asserts on production accessibility identifiers, never on English
+/// or Hebrew labels, so every scenario is localization-safe. Setup Assistant
+/// and Refresh Manager are reached through the real `livecontainer://` routes:
+/// the test announces `SSA_UI_TEST ready_for_deep_link` and the host workflow
+/// answers with `xcrun simctl openurl`. The workflow then asserts the
+/// production `[V3_SETUP] OPEN source=deep-link` log line. No app source is
+/// linked into this target and no view is instantiated directly.
+///
+/// A startup alert is acknowledged explicitly and recorded, never accepted as
+/// a rendered Home screen. Any alert observed by a scenario marks its evidence
+/// `DEGRADED_UI` in the JSON record attached to the test result.
 final class LiveContainerUITests: XCTestCase {
     private var app: XCUIApplication!
+    private var alertsObserved: [String] = []
+    private var tabIdentifiers: [String] = []
 
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
+        alertsObserved = []
+        tabIdentifiers = []
     }
 
     override func tearDownWithError() throws {
         app = nil
     }
 
-    // MARK: - Scenarios
+    // MARK: - Home scenarios
 
     func testHomeDefault() {
-        launch()
-        settleToHome(scenario: "home-default")
-        attachScreenshot(named: "home-default")
+        homeScenario(named: "home-default")
     }
 
     func testHomeDark() {
         // UIKit reads AppleInterfaceStyle from the argument domain, so this is
         // the production dark appearance without touching simulator state.
-        launch(arguments: ["-AppleInterfaceStyle", "Dark"])
-        settleToHome(scenario: "home-dark")
-        attachScreenshot(named: "home-dark")
+        homeScenario(named: "home-dark",
+                     arguments: ["-AppleInterfaceStyle", "Dark"])
     }
 
     func testHomeAccessibilityXXL() {
         // UIKit's preferred content size category override.
-        launch(arguments: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXL"])
-        settleToHome(scenario: "home-ax-xxl")
-        attachScreenshot(named: "home-ax-xxl")
+        homeScenario(named: "home-ax-xxl",
+                     arguments: ["-UIPreferredContentSizeCategoryName",
+                                 "UICTContentSizeCategoryAccessibilityXXL"])
     }
 
     func testHomeHebrewRTL() {
         // The product reads V3AppLanguage from the argument domain, the same
-        // preference the in-app picker writes.
-        launch(language: "he")
-        settleToHome(scenario: "home-he-rtl")
-        attachScreenshot(named: "home-he-rtl")
+        // preference the in-app picker writes; it drives the app's own RTL
+        // layout direction. The system language is not involved.
+        homeScenario(named: "home-he-rtl", language: "he")
     }
 
+    // MARK: - Production deep-link scenarios
+
     func testSetupAssistant() {
-        launch()
-        settleToHome(scenario: "setup")
-        openSettings()
-        let setup = findButton("Setup Assistant", scrolling: true)
-        XCTAssertTrue(setup.exists, "Setup Assistant entry is missing from Settings")
-        setup.tap()
-        XCTAssertTrue(app.navigationBars["Setup Assistant"].waitForExistence(timeout: 60),
-                      "Setup Assistant did not open")
-        XCTAssertTrue(app.staticTexts["Pairing"].waitForExistence(timeout: 60),
-                      "Setup Assistant content did not render")
-        attachScreenshot(named: "setup")
+        deepLinkScenario(named: "setup", language: "en",
+                         screen: "V3_SETUP_SCREEN", assertsTunnelEvidence: true)
+    }
+
+    func testSetupHebrewRTL() {
+        deepLinkScenario(named: "setup-he-rtl", language: "he",
+                         screen: "V3_SETUP_SCREEN", assertsTunnelEvidence: true)
     }
 
     func testRefreshManager() {
-        launch()
-        settleToHome(scenario: "refresh-manager")
-        let manager = findButton("Open Refresh Manager", scrolling: true)
-        XCTAssertTrue(manager.exists, "Open Refresh Manager entry is missing from Home")
-        manager.tap()
-        let navigation = app.navigationBars.matching(
-            NSPredicate(format: "identifier IN %@", ["Refresh", "SideStore refresh"])).firstMatch
-        XCTAssertTrue(navigation.waitForExistence(timeout: 60), "Refresh Manager did not open")
-        let status = app.staticTexts["Status"]
-        let schedule = app.switches["Scheduled refresh"]
-        let manual = app.buttons["Refresh SideStore now"]
-        XCTAssertTrue(status.waitForExistence(timeout: 10)
-                      || schedule.waitForExistence(timeout: 10)
-                      || manual.waitForExistence(timeout: 30),
-                      "Refresh Manager content did not render")
-        attachScreenshot(named: "refresh-manager")
+        deepLinkScenario(named: "refresh-manager", language: "en",
+                         screen: "V3_REFRESH_SCREEN", assertsTunnelEvidence: false)
+    }
+
+    func testRefreshManagerHebrewRTL() {
+        deepLinkScenario(named: "refresh-manager-he-rtl", language: "he",
+                         screen: "V3_REFRESH_SCREEN", assertsTunnelEvidence: false)
+    }
+
+    // MARK: - Scenario drivers
+
+    private func homeScenario(named name: String, language: String = "en",
+                              arguments: [String] = []) {
+        launch(language: language, arguments: arguments)
+        settleToHome(scenario: name)
+        assertUnifiedTabs()
+        attachScreenshot(named: name)
+        attachEvidence(named: name, screen: "V3_HOME_SCREEN")
+    }
+
+    /// The unified shell is structural evidence, not a label: four tabs are
+    /// expected and their production identifiers are recorded when SwiftUI
+    /// propagates them to the tab bar buttons.
+    private func assertUnifiedTabs() {
+        let tabs = app.tabBars.firstMatch
+        XCTAssertTrue(tabs.waitForExistence(timeout: 10), "Unified tab bar did not render")
+        XCTAssertEqual(tabs.buttons.count, 4, "Unified shell must expose four tabs")
+        tabIdentifiers = tabs.buttons.allElementsBoundByIndex.map(\.identifier)
+        print("SSA_UI_TEST tab_identifiers=\(tabIdentifiers.joined(separator: ","))")
+    }
+
+    private func deepLinkScenario(named name: String, language: String,
+                                  screen identifier: String,
+                                  assertsTunnelEvidence: Bool) {
+        launch(language: language)
+        settleToHome(scenario: name)
+        if identifier == "V3_REFRESH_SCREEN" {
+            // The production refresh route activates the NavigationLink near
+            // the end of Home. Scroll the lazy List to it first so its isActive
+            // binding is observed when the URL arrives.
+            for _ in 0..<8 { app.swipeUp() }
+        }
+        // Breadcrumb for the xcodebuild log. The host waits for the launched
+        // app process, then opens the production URL with simctl openurl.
+        print("SSA_UI_TEST ready_for_deep_link scenario=\(name)")
+        guard let screen = waitForScreen(identifier) else {
+            attachScreenshot(named: "\(name)-missing", allowingAlert: true)
+            XCTFail("\(identifier) did not appear after the production deep link for \(name)")
+            attachEvidence(named: name, screen: identifier)
+            return
+        }
+        attachScreenshot(named: name)
+        if assertsTunnelEvidence {
+            assertTunnelEvidence(scenario: name, screen: screen)
+        }
+        attachEvidence(named: name, screen: identifier)
     }
 
     // MARK: - Launch and startup alert
@@ -96,26 +141,27 @@ final class LiveContainerUITests: XCTestCase {
 
     /// Waits until Home is the stable foreground UI. A startup alert is
     /// acknowledged (OK) and recorded, never treated as Home.
-    @discardableResult
-    private func settleToHome(scenario: String, timeout: TimeInterval = 120) -> String? {
-        var startupAlert: String?
+    private func settleToHome(scenario: String, timeout: TimeInterval = 120) {
         var homeStableSince: Date?
+        let home = app.descendants(matching: .any)["V3_HOME_SCREEN"]
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if app.alerts.firstMatch.exists {
                 homeStableSince = nil
-                if let text = handleAppAlert() { startupAlert = text }
+                handleAppAlert()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
                 continue
             }
             if springboard.alerts.firstMatch.exists {
                 homeStableSince = nil
                 handleSystemAlert(springboard.alerts.firstMatch)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
                 continue
             }
-            if app.navigationBars["Home"].exists {
+            if home.exists {
                 if let since = homeStableSince, Date().timeIntervalSince(since) >= 10 {
-                    return startupAlert
+                    return
                 }
                 if homeStableSince == nil { homeStableSince = Date() }
             } else {
@@ -125,13 +171,11 @@ final class LiveContainerUITests: XCTestCase {
         }
         attachScreenshot(named: "\(scenario)-timeout", allowingAlert: true)
         XCTFail("Home did not stay rendered within \(Int(timeout))s for \(scenario)")
-        return startupAlert
     }
 
-    /// Returns the alert text when it was a startup/issue alert.
-    private func handleAppAlert() -> String? {
+    private func handleAppAlert() {
         let alert = app.alerts.firstMatch
-        guard alert.exists else { return nil }
+        guard alert.exists else { return }
         let text = alertText(alert)
         print("SSA_UI_TEST app_alert=\(oneLine(text))")
 
@@ -141,16 +185,15 @@ final class LiveContainerUITests: XCTestCase {
         if isNotificationsPrompt {
             let later = alert.buttons["Later"]
             if later.exists { tap(later) } else if let last = buttons.last { tap(last) }
-            return nil
+            return
         }
 
-        // Any other alert at startup is production failure evidence. Keep it
-        // even when it is not the known SS-LAUNCH alert, and dismiss it
-        // explicitly. The message is localized by V3AppLanguage, so the marker
-        // check only classifies English presentations; the recorded text below
-        // is evidence either way.
-        let startupMarkers = ["could not be launched", "SS-LAUNCH", "embedded SideStore"]
-        let looksLikeStartup = startupMarkers.contains { text.localizedCaseInsensitiveContains($0) }
+        // Any other alert is production failure evidence. Keep it even when it
+        // is not the known SS-LAUNCH alert, and dismiss it explicitly. The
+        // message is localized by V3AppLanguage, so classification only uses
+        // the owned error-ID tokens; the recorded text is evidence either way.
+        alertsObserved.append(text)
+        let looksLikeStartup = isStartupAlert(text)
         let kind = looksLikeStartup ? "startup-alert" : "app-alert"
         attachScreenshot(named: "\(kind)-observed", allowingAlert: true)
         let record = XCTAttachment(string: text)
@@ -167,7 +210,12 @@ final class LiveContainerUITests: XCTestCase {
         } else {
             XCTFail("Alert has no button to acknowledge it: \(oneLine(text))")
         }
-        return looksLikeStartup ? text : nil
+    }
+
+    private func isStartupAlert(_ text: String) -> Bool {
+        ["could not be launched", "SS-LAUNCH", "embedded SideStore"].contains {
+            text.localizedCaseInsensitiveContains($0)
+        }
     }
 
     private func handleSystemAlert(_ alert: XCUIElement) {
@@ -206,29 +254,54 @@ final class LiveContainerUITests: XCTestCase {
         return lines.joined(separator: "\n")
     }
 
-    // MARK: - Navigation and evidence
+    // MARK: - Deep-link evidence
 
-    private func openSettings() {
-        let settings = app.tabBars.buttons["Settings"]
-        if settings.waitForExistence(timeout: 10) {
-            settings.tap()
+    /// Waits for a production screen identifier while still acknowledging any
+    /// alert that appears after the deep link was delivered.
+    private func waitForScreen(_ identifier: String,
+                               timeout: TimeInterval = 180) -> XCUIElement? {
+        let element = app.descendants(matching: .any)[identifier]
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if app.alerts.firstMatch.exists {
+                handleAppAlert()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+                continue
+            }
+            if element.exists { return element }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        return nil
+    }
+
+    /// Asserts the rendered VPN tunnel evidence row. The production row's
+    /// identifier carries its evidence state, so the assertion never reads a
+    /// localized label. The same state is also logged by Setup as
+    /// `[V3_SETUP] STATUS step=tunnel evidence=...` and checked by the host.
+    private func assertTunnelEvidence(scenario: String, screen: XCUIElement) {
+        let row = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "V3_SETUP_TUNNEL_EVIDENCE_")).firstMatch
+        // The Network section can start below the fold, so scroll within the
+        // Setup list until the row is created by the lazy List.
+        let deadline = Date().addingTimeInterval(60)
+        var attempts = 0
+        while !row.exists && Date() < deadline && attempts < 12 {
+            screen.swipeUp()
+            attempts += 1
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        }
+        guard row.exists else {
+            XCTFail("Setup Assistant did not render the VPN tunnel evidence row for \(scenario)")
             return
         }
-        let fallback = app.buttons["Settings"]
-        XCTAssertTrue(fallback.waitForExistence(timeout: 20), "Settings tab did not appear")
-        fallback.tap()
+        let state = row.identifier.replacingOccurrences(of: "V3_SETUP_TUNNEL_EVIDENCE_", with: "")
+        let known = ["actionRequired", "detected", "checking", "failed"]
+        XCTAssertTrue(known.contains(state),
+                      "Unexpected VPN tunnel evidence state '\(state)' for \(scenario)")
+        print("SSA_UI_TEST vpn_tunnel_state=\(state) label=\(oneLine(row.label))")
     }
 
-    private func findButton(_ label: String, scrolling: Bool) -> XCUIElement {
-        let button = app.buttons[label].firstMatch
-        if button.waitForExistence(timeout: 10), button.isHittable { return button }
-        guard scrolling else { return button }
-        for _ in 0..<8 {
-            app.swipeUp()
-            if button.exists, button.isHittable { return button }
-        }
-        return button
-    }
+    // MARK: - Attachments
 
     private func attachScreenshot(named name: String, allowingAlert: Bool = false) {
         if !allowingAlert {
@@ -240,6 +313,31 @@ final class LiveContainerUITests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
         print("SSA_UI_TEST screenshot=\(name)")
+    }
+
+    /// Machine-readable per-scenario evidence. The workflow exports this
+    /// attachment and labels the scenario DEGRADED_UI when an alert was
+    /// dismissed, so a degraded-service UI is never reported as a successful
+    /// embedded SideStore startup.
+    private func attachEvidence(named name: String, screen: String) {
+        let startupAlerts = alertsObserved.filter { isStartupAlert($0) }
+        let payload: [String: Any] = [
+            "scenario": name,
+            "screen": screen,
+            "alerts": alertsObserved,
+            "startup_alert_detected": !startupAlerts.isEmpty,
+            "tab_identifiers": tabIdentifiers,
+            "verdict": alertsObserved.isEmpty ? "UI_OK" : "DEGRADED_UI",
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload,
+                                                    options: [.sortedKeys]) else {
+            XCTFail("Could not encode the evidence record for \(name)")
+            return
+        }
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        attachment.name = "ssa-evidence.\(name)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func oneLine(_ text: String) -> String {

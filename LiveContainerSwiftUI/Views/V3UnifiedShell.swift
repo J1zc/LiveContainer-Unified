@@ -7822,10 +7822,10 @@ struct V3UnifiedTabs: View {
     private let monitor = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     var body: some View {
         TabView(selection: $sharedModel.selectedTab) {
-            V3HomeView().tabItem { Label("Home", systemImage: "house.fill") }.tag(LCTabIdentifier.home)
-            LCAppListView().tabItem { Label("Apps", systemImage: "square.stack.3d.up.fill") }.tag(LCTabIdentifier.apps)
-            V3SourcesView().tabItem { Label("Sources", systemImage: "books.vertical") }.tag(LCTabIdentifier.sources)
-            LCSettingsView().tabItem { Label("Settings", systemImage: "gearshape.fill") }.tag(LCTabIdentifier.settings)
+            V3HomeView().tabItem { Label("Home", systemImage: "house.fill").accessibilityIdentifier("V3_TAB_HOME") }.tag(LCTabIdentifier.home)
+            LCAppListView().tabItem { Label("Apps", systemImage: "square.stack.3d.up.fill").accessibilityIdentifier("V3_TAB_APPS") }.tag(LCTabIdentifier.apps)
+            V3SourcesView().tabItem { Label("Sources", systemImage: "books.vertical").accessibilityIdentifier("V3_TAB_SOURCES") }.tag(LCTabIdentifier.sources)
+            LCSettingsView().tabItem { Label("Settings", systemImage: "gearshape.fill").accessibilityIdentifier("V3_TAB_SETTINGS") }.tag(LCTabIdentifier.settings)
         }
         .environmentObject(status)
         .environment(\.v3StatusStore, status)
@@ -17715,6 +17715,7 @@ struct V3ExperimentalView: View {
 struct V3RefreshDetailView: View {
     var body: some View {
         LCEmbeddedSideStoreRefreshView()
+            .accessibilityIdentifier("V3_REFRESH_SCREEN")
             .navigationTitle("Refresh")
             .navigationBarTitleDisplayMode(.inline)
     }
@@ -18672,6 +18673,9 @@ struct V3SetupAssistantView: View {
                          state: setup.network, destination: nil)
                 setupRow(icon: "network", title: .vpnTunnel,
                          state: setup.tunnel, destination: nil)
+                    // The identifier carries the rendered evidence state so a
+                    // UI test can assert it without reading localized labels.
+                    .accessibilityIdentifier("V3_SETUP_TUNNEL_EVIDENCE_\(setup.tunnel.state)")
                 if ["actionRequired", "detected", "failed"].contains(setup.tunnel.state) {
                     Button {
                         openLocalVPN()
@@ -18838,6 +18842,7 @@ struct V3SetupAssistantView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .accessibilityIdentifier("V3_SETUP_SCREEN")
         .confirmationDialog("Acknowledge this uncertain attempt?", isPresented: $showUncertaintyAcknowledgment,
                             titleVisibility: .visible) {
             Button("I checked the app and its expiration") {
@@ -19421,6 +19426,7 @@ private struct V3HomeView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .accessibilityIdentifier("V3_HOME_SCREEN")
             .navigationTitle("Home")
         }
         .navigationViewStyle(StackNavigationViewStyle())
