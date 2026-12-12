@@ -3128,6 +3128,30 @@ public struct CombinedFailure: Error, LocalizedError {
     }
 }
 
+extension CombinedFailure.LaunchContext {
+    /// Bounded `domain:code` tokens for the recorded native chain. Domains were
+    /// already reduced to the fixed allowlist when this context was built, so a
+    /// token never carries an error description, a path or a userInfo value.
+    var errorChainTokens: [String] {
+        errorChain.map { cause in
+            cause.code.map { "\(cause.domain):\($0)" } ?? "\(cause.domain):unknown"
+        }
+    }
+
+    /// Host-only recovery for the outer launch error. The shared failure model
+    /// redacts every domain outside its fixed allowlist; these two domains are
+    /// fixed constants of the extension launch (this project's LiveProcess
+    /// cancellation domain and Foundation's extension domain), so their name
+    /// and numeric code are safe to keep. Nothing from userInfo is read.
+    static func launchNativeToken(_ error: Error?) -> String? {
+        guard let native = error as NSError? else { return nil }
+        let safe = CombinedFailure.safeDiagnosticUnderlying(domain: native.domain, code: native.code)
+        if safe.domain != "redacted" { return "\(safe.domain):\(safe.code)" }
+        guard ["LiveProcess", "NSExtensionErrorDomain"].contains(native.domain) else { return nil }
+        return "\(native.domain):\(native.code)"
+    }
+}
+
 // LC_ANISETTE_PAIR_FAILURE_V1: finite preservation failures only. Never attach
 // the identifier, provisioning blob, provider response, or Keychain bytes.
 public enum LCAnisettePairError: Error, LocalizedError, Equatable {
@@ -5351,7 +5375,7 @@ final class CombinedServiceConnection {
     private(set) var stage: CombinedFailure.Stage = .hostContainer
     private var launched = false, connected = false, ready = false
     var waitingCount: Int { waiters.count }
-    var onFailure: ((CombinedFailure) -> Void)?
+    var onFailure: (@MainActor (CombinedFailure) -> Void)?
     init(dependencies: Dependencies, timeout: TimeInterval = 45) { self.dependencies = dependencies; self.timeout = timeout }
     func ensureConnected() async throws {
         try Task.checkCancellation()
@@ -5580,8 +5604,31 @@ public struct V3StartupDiagnosticLog {
     public static let capacity = 32
     private(set) var entries: [String] = []
     public init() {}
+    /// Accepts only bounded `domain:code` tokens. Domains reaching this point
+    /// are already allowlisted by CombinedFailure; this second boundary keeps
+    /// prose, paths or arbitrary peer text out even if a caller passes one.
+    private static func sanitizedChain(_ chain: [String]?) -> String? {
+        guard let chain else { return nil }
+        var text = ""
+        for token in chain.prefix(5) {
+            let parts = token.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[0].isEmpty, parts[0].utf8.count <= 64,
+                  parts[0].utf8.allSatisfy({ byte in
+                      (48...57).contains(byte) || (65...90).contains(byte) ||
+                      (97...122).contains(byte) || byte == 46 || byte == 95 || byte == 45
+                  }) else { break }
+            let code = parts[1]
+            guard code == "unknown" || (!code.isEmpty && code.utf8.count <= 10 &&
+                  code.utf8.allSatisfy({ (48...57).contains($0) })) else { break }
+            let candidate = text.isEmpty ? token : text + ">" + token
+            guard candidate.utf8.count <= 256 else { break }
+            text = candidate
+        }
+        return text.isEmpty ? nil : text
+    }
     public mutating func record(_ event: Event, stage: String? = nil,
-                                code: String? = nil, cause: String? = nil) {
+                                code: String? = nil, cause: String? = nil,
+                                underlying: [String]? = nil) {
         var line = "event=" + event.rawValue
         if event == .failed {
             let stages: Set<String> = ["extensionDiscovery", "extensionLaunch", "xpcConnection", "serviceReadiness"]
@@ -5592,6 +5639,9 @@ public struct V3StartupDiagnosticLog {
             line += " stage=" + (stage.flatMap { stages.contains($0) ? $0 : nil } ?? "unknown")
             line += " code=" + (code.flatMap { codes.contains($0) ? $0 : nil } ?? "unknown")
             line += " cause=" + (cause.flatMap { causes.contains($0) ? $0 : nil } ?? "notRecorded")
+            if let underlying = Self.sanitizedChain(underlying) {
+                line += " underlying=" + underlying
+            }
         }
         entries.append(line)
         if entries.count > Self.capacity { entries.removeFirst(entries.count - Self.capacity) }
@@ -5676,6 +5726,7 @@ class RefreshHandler: NSObject {
         retire: { [unowned self] id in self.retire(id) }))
 
     func ensureServiceConnected() async throws {
+        service.onFailure = { [weak self] failure in self?.recordServiceSettlement(failure) }
         // A cancelled begin-request may still call back with a newly launched process.
         // Do not open a second database owner while that launch remains unresolved.
         if retiringRequestPending != nil {
@@ -5749,7 +5800,14 @@ class RefreshHandler: NSObject {
         guard let ext = extensionProcess else { throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError) }
         launchID = id
         startupDiagnostics.record(.launchRequested)
-        NSLog("[V3_SERVICE_START] PROCESS_LAUNCH_BEGIN id=%@", id.uuidString)
+        // The embedded SideStore guest is packaged into Frameworks. Record
+        // only its presence: a simulator build of the bare project has no
+        // guest, and its extension cannot start the service.
+        let guestPresent = UserDefaults.lcMainBundle().map {
+            FileManager.default.fileExists(atPath: $0.bundleURL
+                .appendingPathComponent("Frameworks/SideStoreApp.framework").path)
+        } ?? false
+        NSLog("[V3_SERVICE_START] PROCESS_LAUNCH_BEGIN id=%@ guest_present=%@", id.uuidString, guestPresent ? "yes" : "no")
         let callbacks = CombinedServiceCallbacks(owner: self, identity: id)
         guard let listener = startAnonymousListener(callbacks) else {
             throw CombinedFailure.LaunchContext.launchFailure(stage: .xpcConnection, code: .unavailable,
@@ -5761,9 +5819,14 @@ class RefreshHandler: NSObject {
         item.userInfo = V3EmbeddedSideStoreLaunchPayload.userInfo(
             bookmark: bookmark, endpoint: listener.endpoint,
             identity: V3SharedAppGroup.runtimeIdentity())
-        ext.setRequestCancellationBlock { [weak self] _, error in
+        ext.setRequestCancellationBlock { [weak self, weak ext] uuid, error in
+            // The cancellation callback is the only place the system's launch
+            // error is delivered. Keep its safe chain and the two observations
+            // it can still establish; never invent a PID from the request UUID.
+            let pidObserved = uuid.map { ext?.pid(forRequestIdentifier: $0) ?? 0 } ?? 0
             Task { @MainActor in self?.failed(id, stage: .extensionLaunch, underlying: error,
-                launchSourceStep: .requestCancellation) }
+                launchSourceStep: .requestCancellation,
+                requestIdentifierObserved: uuid != nil, pidObserved: pidObserved > 0) }
         }
         ext.setRequestInterruptionBlock { [weak self] _ in
             Task { @MainActor in self?.failed(id, stage: .extensionLaunch, code: .interrupted,
@@ -5968,11 +6031,32 @@ class RefreshHandler: NSObject {
             stage: stage, code: code, id: refreshRunID ?? id.uuidString,
             retryable: refreshContinuation == nil && code == .interrupted ? true : nil,
             launchContext: context)
+        var errorChain = failure.launchContext?.errorChainTokens ?? []
+        if errorChain.first == "redacted:unknown",
+           let native = CombinedFailure.LaunchContext.launchNativeToken(underlying) {
+            errorChain[0] = native
+        }
         startupDiagnostics.record(.failed, stage: failure.stage.rawValue, code: failure.code.rawValue,
-            cause: failure.safeCause?.rawValue)
-        NSLog("[V3_SERVICE_START] START_FAILED id=%@ stage=%@ code=%@", id.uuidString, failure.stage.rawValue, failure.code.rawValue)
+            cause: failure.safeCause?.rawValue, underlying: errorChain)
+        NSLog("[V3_SERVICE_START] START_FAILED id=%@ stage=%@ code=%@ source_step=%@ error_chain=%@",
+            id.uuidString, failure.stage.rawValue, failure.code.rawValue,
+            failure.launchContext?.sourceStep.rawValue ?? "unknown",
+            errorChain.isEmpty ? "none" : errorChain.joined(separator: ">"))
         finishRefreshContinuation(.failure(failure))
         service.fail(id, failure)
+    }
+    /// The launch deadline settles inside the service state machine without a
+    /// host callback. Record it once so a launch that never called back cannot
+    /// disappear from the diagnostics. An explicit stop is not recorded here:
+    /// it also retires a service that already became ready.
+    private func recordServiceSettlement(_ failure: CombinedFailure) {
+        guard failure.launchContext?.sourceStep == .startupTimeout else { return }
+        let errorChain = failure.launchContext?.errorChainTokens ?? []
+        startupDiagnostics.record(.failed, stage: failure.stage.rawValue, code: failure.code.rawValue,
+            cause: failure.safeCause?.rawValue, underlying: errorChain)
+        NSLog("[V3_SERVICE_START] START_FAILED id=%@ stage=%@ code=%@ source_step=startupTimeout error_chain=%@",
+            failure.correlationID, failure.stage.rawValue, failure.code.rawValue,
+            errorChain.isEmpty ? "none" : errorChain.joined(separator: ">"))
     }
     private func retire(_ id: UUID) {
         guard launchID == id else { return }
