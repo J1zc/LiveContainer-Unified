@@ -243,6 +243,32 @@ final class LiveContainerUITests: XCTestCase {
         if let last = alert.buttons.allElementsBoundByIndex.last { tap(last) }
     }
 
+    /// Dismisses every app or system alert that is presented and returns true
+    /// once none is left. The embedded SideStore launch failure is reported
+    /// asynchronously, so a screen that exists is not yet a settled capture
+    /// target: callers retry after this instead of assuming no alert can
+    /// appear. A dismissed alert is recorded as degraded evidence by
+    /// `handleAppAlert`, never hidden.
+    @discardableResult
+    private func clearAlerts(timeout: TimeInterval = 30) -> Bool {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if app.alerts.firstMatch.exists {
+                handleAppAlert()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+                continue
+            }
+            if springboard.alerts.firstMatch.exists {
+                handleSystemAlert(springboard.alerts.firstMatch)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
     /// Taps by coordinate when large accessibility sizes push a control out of
     /// the hittable area but keep it on screen.
     private func tap(_ element: XCUIElement) {
@@ -264,15 +290,22 @@ final class LiveContainerUITests: XCTestCase {
 
     // MARK: - Deep-link evidence
 
-    /// Waits for a production screen identifier while still acknowledging any
-    /// alert that appears after the deep link was delivered.
+    /// Waits for a production screen identifier to stay rendered and
+    /// alert-free for a stability window. The identifier alone is not a
+    /// settled state: opening Setup asks the embedded SideStore service to
+    /// start, and its launch failure is reported as an alert up to a couple of
+    /// seconds later. Returning on first existence let that alert cover the
+    /// screenshot, so any alert resets the window and is acknowledged.
     private func waitForScreen(_ identifier: String,
-                               timeout: TimeInterval = 180) -> XCUIElement? {
+                               timeout: TimeInterval = 180,
+                               stability: TimeInterval = 3) -> XCUIElement? {
         let element = app.descendants(matching: .any)[identifier]
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let deadline = Date().addingTimeInterval(timeout)
+        var stableSince: Date?
         while Date() < deadline {
             if app.alerts.firstMatch.exists {
+                stableSince = nil
                 handleAppAlert()
                 RunLoop.current.run(until: Date().addingTimeInterval(0.5))
                 continue
@@ -282,11 +315,19 @@ final class LiveContainerUITests: XCTestCase {
             // loop has already finished. Leaving that confirmation unanswered
             // drops the deep link, so it is handled for the whole wait too.
             if springboard.alerts.firstMatch.exists {
+                stableSince = nil
                 handleSystemAlert(springboard.alerts.firstMatch)
                 RunLoop.current.run(until: Date().addingTimeInterval(0.5))
                 continue
             }
-            if element.exists { return element }
+            if element.exists {
+                if let since = stableSince, Date().timeIntervalSince(since) >= stability {
+                    return element
+                }
+                if stableSince == nil { stableSince = Date() }
+            } else {
+                stableSince = nil
+            }
             RunLoop.current.run(until: Date().addingTimeInterval(0.25))
         }
         return nil
@@ -329,10 +370,34 @@ final class LiveContainerUITests: XCTestCase {
     // MARK: - Attachments
 
     private func attachScreenshot(named name: String, allowingAlert: Bool = false) {
-        if !allowingAlert {
+        guard !allowingAlert else {
+            addScreenshot(named: name)
+            return
+        }
+        // An alert that appears now is production evidence, not something to
+        // hide: clearAlerts acknowledges it through its own button and records
+        // it as degraded evidence. The capture is accepted only when the
+        // hierarchy is alert-free before and after it, so a screenshot can
+        // never silently contain an alert covering the UI. A persistent alert
+        // still fails the test.
+        for _ in 0..<3 {
+            XCTAssertTrue(clearAlerts(), "An alert covering \(name) could not be dismissed")
             XCTAssertEqual(app.alerts.count, 0,
                            "Refusing to capture \(name) while an alert covers the UI")
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            // The alert can also arrive while the screenshot is being taken;
+            // in that case the image is discarded instead of exported.
+            guard app.alerts.count == 0 else { continue }
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            print("SSA_UI_TEST screenshot=\(name)")
+            return
         }
+        XCTFail("Could not capture \(name) without an alert covering the UI")
+    }
+
+    private func addScreenshot(named name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
