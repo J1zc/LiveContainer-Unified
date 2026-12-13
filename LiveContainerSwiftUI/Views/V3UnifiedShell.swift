@@ -12663,12 +12663,18 @@ struct V3OperationSheet: View {
                 }
             } catch { }
             reconciliationReadback = readback
-            if readback != .uncertain {
+            // Only a proven terminal readback releases uncertainty ownership.
+            // An unavailable or uncertain result must keep the exact session
+            // marked so no other surface can admit a new mutation.
+            switch readback {
+            case .completed, .settledFailure:
                 V3ServiceBridge.shared.retireReconciledOperationService(sessionID: sessionID)
                 uncertainSessionID = nil
                 needsDeviceConfirmation = false
                 deviceCheckConfirmedForCompletion = false
                 finishReconciliationAfterRetirement()
+            case .uncertain, .unavailable:
+                break
             }
             retryBlocked = !V3OperationReconciliationPolicy.mayStartNewAttempt(readback)
             status.reload()
