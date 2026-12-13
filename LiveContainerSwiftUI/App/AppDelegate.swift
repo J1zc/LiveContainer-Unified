@@ -543,6 +543,38 @@ enum LiveContainerNetworkPreflight {
                 "\($0)=\(evidence[$0] ?? "unknown")"
             }.joined(separator: " ")
         }
+
+        /// What this process has observed before any activation decision.
+        static func initial(tunnelPresent: Bool) -> [String: String] {
+            ["activation_requested": "no", "activation_method": "none",
+             "app_returned": "not_requested",
+             "tunnel_observed": tunnelPresent ? "present" : "absent",
+             "settle_outcome": "not_reached",
+             "transport_ready": "not_recorded",
+             "final_admission": "not_attempted"]
+        }
+
+        /// One foreground URL-scheme activation request. The final admission is
+        /// recorded only when the attempt resolves.
+        static func foregroundRequested() -> [String: String] {
+            ["activation_requested": "yes", "activation_method": "url_scheme",
+             "app_returned": "not_requested", "final_admission": "not_attempted"]
+        }
+
+        /// Admission of the original request after the VPN stage. Interface
+        /// presence is an observation, never a claim of live transport: the
+        /// owned pipeline still verifies provider identity and readiness.
+        static func resumed(tunnelPresent: Bool) -> [String: String] {
+            ["tunnel_observed": tunnelPresent ? "present" : "absent",
+             "transport_ready": "owned_pipeline_pending",
+             "final_admission": "resume_original_request"]
+        }
+
+        /// No admission: a preflight or activation failure stopped the run
+        /// before any mutation.
+        static func stopped() -> [String: String] {
+            ["final_admission": "stop_before_mutation"]
+        }
     }
 
     /// Merge host activation evidence into the exact active run record. This is
@@ -573,11 +605,18 @@ enum LiveContainerNetworkPreflight {
     }
     // V3_VPN_ACTIVATION_EVIDENCE_END
 
+    /// Record that the original request is admitted again after a successful
+    /// foreground activation. Interface presence stays an observation: the
+    /// owned pipeline still decides transport readiness.
+    static func recordResumedAdmission(runID: String) {
+        recordActivation(LiveContainerVPNActivationEvidence.resumed(tunnelPresent: hasTunnelInterface()),
+                         runID: runID)
+    }
+
     static func enableInForeground(runID: String) async throws {
         try Task.checkCancellation()
         guard UUID(uuidString: runID)?.uuidString == runID else { throw CancellationError() }
-        recordActivation(["activation_requested": "yes", "activation_method": "url_scheme",
-                          "app_returned": "not_requested", "final_admission": "not_attempted"], runID: runID)
+        recordActivation(LiveContainerVPNActivationEvidence.foregroundRequested(), runID: runID)
         guard UIApplication.shared.applicationState == .active,
               let scheme = UserDefaults.lcAppUrlScheme(), !scheme.isEmpty else {
             recordActivation(["final_admission": "stop_before_mutation"], runID: runID)
@@ -693,11 +732,13 @@ enum LiveContainerNetworkPreflight {
             return // Never a provider identity or live transport proof.
         case .wifiUnavailable:
             recordActiveActivation(["settle_outcome": "wifi_unavailable",
-                                    "tunnel_observed": "not_observed"])
+                                    "tunnel_observed": "not_observed",
+                                    "final_admission": "stop_before_mutation"])
             throw failure(1, "Wi-Fi was lost while enabling LocalDevVPN. Reconnect and retry.")
         case .tunnelUnavailable:
             recordActiveActivation(["settle_outcome": "tunnel_unavailable",
-                                    "tunnel_observed": "absent"])
+                                    "tunnel_observed": "absent",
+                                    "final_admission": "stop_before_mutation"])
             throw failure(2, "No tunnel interface appeared after enabling LocalDevVPN. Open LocalDevVPN and retry refresh.")
         }
     }
@@ -731,12 +772,7 @@ enum LiveContainerNetworkPreflight {
         print("[AUTO_REFRESH] WIFI_PREFLIGHT_PASS")
         var activationAttempted = false
         var tunnelPresent = hasTunnelInterface()
-        recordActivation(["activation_requested": "no", "activation_method": "none",
-                          "app_returned": "not_requested",
-                          "tunnel_observed": tunnelPresent ? "present" : "absent",
-                          "settle_outcome": "not_reached",
-                          "transport_ready": "not_recorded",
-                          "final_admission": "not_attempted"], runID: runID)
+        recordActivation(LiveContainerVPNActivationEvidence.initial(tunnelPresent: tunnelPresent), runID: runID)
         if !tunnelPresent, allowForegroundActivation {
             guard ownsRun() else { throw CancellationError() }
             activationAttempted = true
@@ -747,14 +783,11 @@ enum LiveContainerNetworkPreflight {
                 recordActivation(["final_admission": "cancelled"], runID: runID)
                 throw CancellationError()
             } catch {
-                recordActivation(["final_admission": "stop_before_mutation"], runID: runID)
+                recordActivation(LiveContainerVPNActivationEvidence.stopped(), runID: runID)
                 throw error
             }
             tunnelPresent = hasTunnelInterface()
-            recordActivation(["activation_method": "url_scheme",
-                              "tunnel_observed": tunnelPresent ? "present" : "absent",
-                              "transport_ready": "owned_pipeline_pending",
-                              "final_admission": "resume_original_request"], runID: runID)
+            recordActivation(LiveContainerVPNActivationEvidence.resumed(tunnelPresent: tunnelPresent), runID: runID)
         }
         if LiveContainerVPNOnDemandReadinessPolicy.shouldDeferToOwnedProbe(
             isBackground: scheduledBackground,
@@ -769,12 +802,12 @@ enum LiveContainerNetworkPreflight {
         }
         guard tunnelPresent else {
             print("[AUTO_REFRESH] LOCALDEVVPN_VERIFY_FAIL reason=no_utun_interface")
-            recordActivation(["final_admission": "stop_before_mutation"], runID: runID)
+            recordActivation(LiveContainerVPNActivationEvidence.stopped(), runID: runID)
             throw failure(2, "Open LiveContainer and enable LocalDevVPN to continue refresh.")
         }
         // Interface presence is not proof of provider identity or CoreDevice readiness.
         print("[AUTO_REFRESH] VPN_INTERFACE_PRESENT readiness=requires_coredevice_verification")
-        recordActivation(["final_admission": "resume_original_request"], runID: runID)
+        recordActivation(LiveContainerVPNActivationEvidence.resumed(tunnelPresent: true), runID: runID)
         return .tunnelInterfaceObserved(activationAttempted: activationAttempted)
     }
 }
@@ -1262,6 +1295,7 @@ enum LiveContainerAutoRefreshScheduler {
                   defaults.string(forKey: uncertainMutationKey) == nil else { throw CancellationError() }
             defaults.removeObject(forKey: verificationKey)
             print("[LIVE_CONTAINER_REFRESH] VPN_RECOVERY_RECHECK run_id=\(runID.uuidString) retry=1")
+            LiveContainerNetworkPreflight.recordResumedAdmission(runID: runID.uuidString)
         })
     }
 
