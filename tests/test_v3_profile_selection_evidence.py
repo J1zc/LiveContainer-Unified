@@ -71,12 +71,45 @@ class ProfileSelectionEvidenceTests(unittest.TestCase):
     def test_every_named_invariant_has_one_identity(self):
         source = selection_policy()
         for invariant in ("duplicateTargetExtensionKey", "installedExtensionMismatch",
-                          "missingTargetExtension", "duplicateExtensionProfile",
-                          "profileInventoryMismatch"):
+                          "installedExtensionKeyMissing", "installedExtensionSignedIDMismatch",
+                          "installedExtensionDuplicate", "missingTargetExtension",
+                          "duplicateExtensionProfile", "profileInventoryMismatch"):
             self.assertIn("case " + invariant, source)
         for identity in ("duplicateTarget", "unexpectedInstalled", "missingTarget",
                          "duplicateProfile", "inventoryMismatch"):
             self.assertIn("return ." + identity, source)
+
+    def test_installed_extension_conditions_are_distinct_finite_tokens(self):
+        policy = selection_policy()
+        source = SUPPORT.read_text(encoding="utf-8")
+        tokens = ("installedExtensionKeyMissing", "installedExtensionSignedIDMismatch",
+                  "installedExtensionDuplicate")
+        for token in tokens:
+            self.assertIn("case " + token, policy)
+            self.assertIn('"' + token + '"', source.split("selectionRejectionKinds", 1)[1])
+        # Each token carries its own explanation and all remain fail-closed.
+        for detail in ("has no matching target extension key",
+                       "signed identity does not match",
+                       "More than one installed extension"):
+            self.assertIn(detail, policy)
+
+    def test_evidence_is_a_genuine_set_comparison(self):
+        policy = selection_policy()
+        self.assertIn("expected == matched + missing", policy)
+        self.assertIn("actual == matched + unexpected + duplicated", policy)
+        self.assertNotIn("missing == max(0, expected - actual)", policy)
+        self.assertNotIn("unexpected == max(0, actual - expected)", policy)
+        for field in ('"matched"', '"duplicated"'):
+            self.assertIn(field, policy)
+
+    def test_evidence_pattern_stays_strict_and_bounded(self):
+        source = SUPPORT.read_text(encoding="utf-8")
+        line = next(line for line in source.splitlines()
+                    if "profileSelectionEvidencePattern =" in line)
+        self.assertTrue(line.rstrip().endswith('$"'))
+        self.assertNotIn(".*", line)
+        for field in ("expected", "actual", "matched", "missing", "unexpected", "duplicated"):
+            self.assertIn(field + r"=\\d{1,4}", line)
 
     def test_unreachable_guards_are_documented(self):
         source = selection_policy()
@@ -92,6 +125,13 @@ class ProfileSelectionEvidenceTests(unittest.TestCase):
         self.assertIn('row["selectionRejection"] = invariant.rawValue', source)
         self.assertIn('row["selectionIdentity"] = parsed.identity.rawValue', source)
         self.assertIn('row["selectionCounts"]', source)
+        # Presentation and the copied-details revalidator keep the full set
+        # comparison, and the boundary cross-checks evidence against the token.
+        self.assertIn('matched=\\(parsed.matched)', source)
+        self.assertIn('duplicated=\\(parsed.duplicated)', source)
+        self.assertIn("expected == matched + missing", source)
+        self.assertIn("actual == matched + unexpected + duplicated", source)
+        self.assertIn("parsed.isConsistent(withRejection: rejection)", source)
         shell = (ROOT / "LiveContainerSwiftUI/Views/V3UnifiedShell.swift").read_text()
         self.assertIn("V3ProfileSelectionInvariant(rawValue: rejection)", shell)
 
