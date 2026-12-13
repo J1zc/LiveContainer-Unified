@@ -176,8 +176,11 @@ def coverage(s, retained_baseline=None):
                 assert re.search(r'private static let \w+ = "' + raw + '"', source), raw
                 continue
             if raw.startswith('V3'):
-                # Only host-owned event names, not product copy.
-                assert 'Notification.Name("' + raw + '")' in source, raw
+                # Only host-owned event names and stable UI-test identifiers,
+                # not product copy. Identifiers must be used exactly as one.
+                if 'Notification.Name("' + raw + '")' in source:
+                    continue
+                assert '.accessibilityIdentifier("' + raw + '")' in source, raw
                 continue
             keys.add(json.loads('"' + raw + '"'))
         by_section[name] = sorted(keys)

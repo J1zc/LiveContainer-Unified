@@ -207,8 +207,33 @@ def check(root, baseline, output):
         replace_once(g.block(source, 'private func openLocalVPN'),
                      g.block(old_view, 'private func openLocalVPN'))
         return source
-    normalized = normalize_owned_titles(normalize_connection_evidence(normalize_local_vpn_guidance(normalize_uncertainty_recovery(view))))
+    def normalize_ui_acceptance_identifiers(source):
+        # Stable UI-test identifiers are presentation-only additions. Remove
+        # exactly the reviewed identifier uses so every other Setup byte still
+        # has to match the delivered baseline.
+        reviewed = [
+            '                    // The identifier carries the rendered evidence state so a\n'
+            '                    // UI test can assert it without reading localized labels.\n'
+            '                    .accessibilityIdentifier("V3_SETUP_TUNNEL_EVIDENCE_\\(setup.tunnel.state)")\n',
+            '        .accessibilityIdentifier("V3_SETUP_SCREEN")\n',
+        ]
+        for addition in reviewed:
+            assert source.count(addition) == 1, addition
+            source = source.replace(addition, '', 1)
+        return source
+    normalized = normalize_owned_titles(normalize_connection_evidence(normalize_local_vpn_guidance(normalize_uncertainty_recovery(normalize_ui_acceptance_identifiers(view)))))
     assert normalized == normalize_owned_titles(old_view)
+    # Prove a changed identifier is not erased by the exact identifier projection.
+    changed_identifier = view.replace(
+        '.accessibilityIdentifier("V3_SETUP_SCREEN")',
+        '.accessibilityIdentifier("V3_SETUP_SCREEN_CHANGED")', 1)
+    assert changed_identifier != view
+    try:
+        normalize_ui_acceptance_identifiers(changed_identifier)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError('Changed UI identifier escaped the exact projection')
     # Prove unrelated mutations are not erased by the narrow normalizer.
     assert normalize_owned_titles(normalize_connection_evidence(view.replace(
         'if setup.testRunning { setup.cancelTest() }', 'if setup.testRunning { }', 1))) != normalize_owned_titles(old_view)
