@@ -105,7 +105,10 @@ final class LiveContainerUITests: XCTestCase {
                                   screen identifier: String,
                                   assertsTunnelEvidence: Bool) {
         launch(language: language)
-        settleToHome(scenario: name)
+        // The host opens the URL on its own schedule, so Setup can already be
+        // presented while Home is still settling. In that case the target
+        // screen is the settled state, not Home behind a sheet.
+        settleToHome(scenario: name, orScreen: identifier)
         if identifier == "V3_REFRESH_SCREEN" {
             // The production refresh route activates the NavigationLink near
             // the end of Home. Scroll the lazy List to it first so its isActive
@@ -140,10 +143,14 @@ final class LiveContainerUITests: XCTestCase {
     }
 
     /// Waits until Home is the stable foreground UI. A startup alert is
-    /// acknowledged (OK) and recorded, never treated as Home.
-    private func settleToHome(scenario: String, timeout: TimeInterval = 120) {
+    /// acknowledged (OK) and recorded, never treated as Home. When `orScreen`
+    /// is supplied, that production identifier is also a settled state: the
+    /// host may deliver a deep link before Home has been stable for 10 s.
+    private func settleToHome(scenario: String, orScreen screen: String? = nil,
+                              timeout: TimeInterval = 120) {
         var homeStableSince: Date?
         let home = app.descendants(matching: .any)["V3_HOME_SCREEN"]
+        let target = screen.map { app.descendants(matching: .any)[$0] }
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -159,6 +166,7 @@ final class LiveContainerUITests: XCTestCase {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.5))
                 continue
             }
+            if target?.exists == true { return }
             if home.exists {
                 if let since = homeStableSince, Date().timeIntervalSince(since) >= 10 {
                     return
@@ -225,7 +233,7 @@ final class LiveContainerUITests: XCTestCase {
         record.name = "system-alert"
         record.lifetime = .keepAlways
         add(record)
-        for label in ["Allow", "OK", "Continue", "Don't Allow", "Don’t Allow"] {
+        for label in ["Allow", "Open", "OK", "Continue", "Don't Allow", "Don’t Allow"] {
             let button = alert.buttons[label]
             if button.exists {
                 tap(button)
@@ -261,10 +269,20 @@ final class LiveContainerUITests: XCTestCase {
     private func waitForScreen(_ identifier: String,
                                timeout: TimeInterval = 180) -> XCUIElement? {
         let element = app.descendants(matching: .any)[identifier]
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if app.alerts.firstMatch.exists {
                 handleAppAlert()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+                continue
+            }
+            // The host opens the URL while this loop is running, so
+            // LaunchServices can ask "Open in ...?" here, after the Home settle
+            // loop has already finished. Leaving that confirmation unanswered
+            // drops the deep link, so it is handled for the whole wait too.
+            if springboard.alerts.firstMatch.exists {
+                handleSystemAlert(springboard.alerts.firstMatch)
                 RunLoop.current.run(until: Date().addingTimeInterval(0.5))
                 continue
             }
@@ -282,10 +300,17 @@ final class LiveContainerUITests: XCTestCase {
         let row = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier BEGINSWITH %@", "V3_SETUP_TUNNEL_EVIDENCE_")).firstMatch
         // The Network section can start below the fold, so scroll within the
-        // Setup list until the row is created by the lazy List.
+        // Setup list until the row is created by the lazy List. The service can
+        // also fail while this runs, so an alert is acknowledged instead of
+        // being allowed to swallow the scroll.
         let deadline = Date().addingTimeInterval(60)
         var attempts = 0
         while !row.exists && Date() < deadline && attempts < 12 {
+            if app.alerts.firstMatch.exists {
+                handleAppAlert()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+                continue
+            }
             screen.swipeUp()
             attempts += 1
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))

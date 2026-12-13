@@ -10205,6 +10205,10 @@ struct V3UserFacingIssue: Equatable {
             if anisetteNetworkFailure || anisetteServerUnavailable { return nil }
             if safeCause == CombinedFailure.SafeCause.pairingRequired.rawValue ||
                safeCause == CombinedFailure.SafeCause.invalidPairingFile.rawValue { return "pairing" }
+            // A refresh-readiness failure stopped before any mutation; the
+            // connection settings own its prerequisite even when the generic
+            // stage would not implicate connectivity.
+            if sourceStep == CombinedFailure.SourceStep.refreshReadiness.rawValue { return "connection" }
             if safeCause == CombinedFailure.SafeCause.authResponseCapacityUnavailable.rawValue { return "signIn" }
             if safeCause == CombinedFailure.SafeCause.keychainSignOutFailed.rawValue { return "signIn" }
             if safeCause == CombinedFailure.SafeCause.sourceRemoveFailed.rawValue ||
@@ -10294,6 +10298,8 @@ struct V3UserFacingIssue: Equatable {
                 return .prerequisite
             }
             if retryable == false { return .blocked }
+            if V3MutationReconciliationPolicy.requiresReadback(operation: operation, stage: stage,
+                code: code, retryable: retryable) { return .blocked }
             if destination == "connection" && retryable == true { return .allowed }
             if retryable == true { return .allowed }
             return .unknown
@@ -11105,6 +11111,89 @@ enum V3IssueActionOutcomePolicy {
     }
 }
 
+// V3_MUTATION_RECONCILIATION_V1: one rule for every failing mutation. A change
+// that may already have reached the device is never retried on a guess: Retry
+// stays closed until an authoritative readback proves the backend settled. The
+// retry gate and the reconciliation action both read this rule, so they cannot
+// disagree about whether a mutation is still in flight.
+enum V3MutationReconciliationPolicy {
+    static let operations: Set<String> = [
+        "install", "update", "installURL", "installSharedIPA", "refresh"]
+    static let postDispatchStages: Set<String> = [
+        CombinedFailure.Stage.installation.rawValue,
+        CombinedFailure.Stage.refreshVerification.rawValue,
+        CombinedFailure.Stage.persistence.rawValue]
+
+    static func isMutation(_ operation: String) -> Bool { operations.contains(operation) }
+
+    /// Unknown retryability after dispatch, a timeout, an interruption and a
+    /// cancellation all mean the same thing: the mutation may have happened.
+    /// A plain non-retryable failure without one of those lifecycle codes is
+    /// settled evidence and needs no readback.
+    static func requiresReadback(operation: String, stage: String,
+                                 code: String, retryable: Bool?) -> Bool {
+        guard isMutation(operation) else { return false }
+        // A command-stage timeout or interruption can also be a lost dispatch
+        // reply: the request left the host but no session was bound.
+        let postDispatch = postDispatchStages.contains(stage) ||
+            (stage == CombinedFailure.Stage.command.rawValue &&
+                ["timedOut", "interrupted"].contains(code))
+        guard postDispatch else { return false }
+        if retryable == nil { return true }
+        return ["timedOut", "interrupted", "cancelled"].contains(code)
+    }
+}
+
+// The recovered outcome of an authoritative readback. Only a settled failure
+// reopens a new attempt: a completed operation must not be repeated and an
+// unsettled one may still be mutating the device.
+enum V3OperationReconciliationReadback: Equatable {
+    case completed
+    case settledFailure
+    case uncertain
+    case unavailable
+}
+
+enum V3OperationReconciliationPolicy {
+    static func readback(state: String?, backendSettled: Bool?,
+                         outcomeUnknown: Bool) -> V3OperationReconciliationReadback {
+        guard let state else { return .unavailable }
+        if ["working", "awaitingPrompt", "cancelling"].contains(state) { return .uncertain }
+        guard !outcomeUnknown, backendSettled == true else { return .uncertain }
+        if state == "completed" { return .completed }
+        if ["failed", "cancelled", "timedOut", "requiresSource", "waitingForAuthentication"].contains(state) {
+            return .settledFailure
+        }
+        return .uncertain
+    }
+
+    static func mayStartNewAttempt(_ readback: V3OperationReconciliationReadback?) -> Bool {
+        readback == .settledFailure
+    }
+
+    static func recoveredTitle(_ readback: V3OperationReconciliationReadback) -> String {
+        switch readback {
+        case .completed: return "The operation completed."
+        case .settledFailure: return "The operation ended without completing."
+        case .uncertain: return "The operation result is still uncertain."
+        case .unavailable: return "No authoritative result was retained."
+        }
+    }
+
+    static func explanation(_ readback: V3OperationReconciliationReadback) -> String {
+        switch readback {
+        case .completed:
+            return "The readback shows this operation completed. Do not run it again."
+        case .settledFailure:
+            return "The readback shows this operation ended and the backend is settled. Verify the app, then start a new attempt if needed."
+        case .uncertain:
+            return "The readback could not prove the operation ended. It may still be running, so Retry remains closed."
+        case .unavailable:
+            return "Check the app on the device before starting another operation."
+        }
+    }
+}
+
 struct V3OperationFailureDetails {
     let operation: String
     let stage: String
@@ -11139,6 +11228,11 @@ struct V3OperationFailureDetails {
             ? failure.signingContext["refresh_failure_kind"] : nil
     }
 
+    var requiresReconciliation: Bool {
+        V3MutationReconciliationPolicy.requiresReadback(operation: operation, stage: stage,
+            code: code, retryable: retryable)
+    }
+
     var retryDisposition: V3RetryDisposition {
         if safeCause == CombinedFailure.SafeCause.catalogSourceUnavailable.rawValue ||
            safeCause == CombinedFailure.SafeCause.responseEncodingFailed.rawValue ||
@@ -11146,17 +11240,9 @@ struct V3OperationFailureDetails {
             return .blocked
         }
         if retryable == false { return .blocked }
-        // An installation whose *mutation* state is unknown must never offer an
-        // unconditional retry. A pre-dispatch failure (signing, provisioning,
-        // transport) is not a mutation risk, so unknown retry usefulness stays
-        // honestly unknown there.
-        let postDispatchStages: Set<String> = [CombinedFailure.Stage.installation.rawValue,
-                                               CombinedFailure.Stage.refreshVerification.rawValue,
-                                               CombinedFailure.Stage.persistence.rawValue]
-        if ["install", "update", "installURL", "installSharedIPA"].contains(operation),
-           retryable == nil, postDispatchStages.contains(stage) {
-            return .blocked
-        }
+        // A dispatched mutation whose outcome is not proven must reconcile
+        // against authoritative state before any retry.
+        if requiresReconciliation { return .blocked }
         // A readiness failure stopped before any mutation; the prerequisite must
         // be fixed first, and retrying blindly cannot help.
         if readinessKind != nil { return .prerequisite }
@@ -11299,6 +11385,9 @@ struct V3OperationFailureDetails {
         case "certificates": return "Open Certificates and review the active certificate and provisioning profile."
         case "setup": return "Open Health Check / Connection and restore the required connection."
         default:
+            if requiresReconciliation {
+                return "Check the app on the device, then reconcile this operation before trying again."
+            }
             if retryable == false {
                 return "This operation is not marked safe to retry. Check the app and signing status before running it again."
             }

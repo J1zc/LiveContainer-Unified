@@ -3282,6 +3282,10 @@ struct V3UserFacingIssue: Equatable {
             if anisetteNetworkFailure || anisetteServerUnavailable { return nil }
             if safeCause == CombinedFailure.SafeCause.pairingRequired.rawValue ||
                safeCause == CombinedFailure.SafeCause.invalidPairingFile.rawValue { return "pairing" }
+            // A refresh-readiness failure stopped before any mutation; the
+            // connection settings own its prerequisite even when the generic
+            // stage would not implicate connectivity.
+            if sourceStep == CombinedFailure.SourceStep.refreshReadiness.rawValue { return "connection" }
             if safeCause == CombinedFailure.SafeCause.authResponseCapacityUnavailable.rawValue { return "signIn" }
             if safeCause == CombinedFailure.SafeCause.keychainSignOutFailed.rawValue { return "signIn" }
             if safeCause == CombinedFailure.SafeCause.sourceRemoveFailed.rawValue ||
@@ -3371,6 +3375,8 @@ struct V3UserFacingIssue: Equatable {
                 return .prerequisite
             }
             if retryable == false { return .blocked }
+            if V3MutationReconciliationPolicy.requiresReadback(operation: operation, stage: stage,
+                code: code, retryable: retryable) { return .blocked }
             if destination == "connection" && retryable == true { return .allowed }
             if retryable == true { return .allowed }
             return .unknown
@@ -4182,6 +4188,89 @@ enum V3IssueActionOutcomePolicy {
     }
 }
 
+// V3_MUTATION_RECONCILIATION_V1: one rule for every failing mutation. A change
+// that may already have reached the device is never retried on a guess: Retry
+// stays closed until an authoritative readback proves the backend settled. The
+// retry gate and the reconciliation action both read this rule, so they cannot
+// disagree about whether a mutation is still in flight.
+enum V3MutationReconciliationPolicy {
+    static let operations: Set<String> = [
+        "install", "update", "installURL", "installSharedIPA", "refresh"]
+    static let postDispatchStages: Set<String> = [
+        CombinedFailure.Stage.installation.rawValue,
+        CombinedFailure.Stage.refreshVerification.rawValue,
+        CombinedFailure.Stage.persistence.rawValue]
+
+    static func isMutation(_ operation: String) -> Bool { operations.contains(operation) }
+
+    /// Unknown retryability after dispatch, a timeout, an interruption and a
+    /// cancellation all mean the same thing: the mutation may have happened.
+    /// A plain non-retryable failure without one of those lifecycle codes is
+    /// settled evidence and needs no readback.
+    static func requiresReadback(operation: String, stage: String,
+                                 code: String, retryable: Bool?) -> Bool {
+        guard isMutation(operation) else { return false }
+        // A command-stage timeout or interruption can also be a lost dispatch
+        // reply: the request left the host but no session was bound.
+        let postDispatch = postDispatchStages.contains(stage) ||
+            (stage == CombinedFailure.Stage.command.rawValue &&
+                ["timedOut", "interrupted"].contains(code))
+        guard postDispatch else { return false }
+        if retryable == nil { return true }
+        return ["timedOut", "interrupted", "cancelled"].contains(code)
+    }
+}
+
+// The recovered outcome of an authoritative readback. Only a settled failure
+// reopens a new attempt: a completed operation must not be repeated and an
+// unsettled one may still be mutating the device.
+enum V3OperationReconciliationReadback: Equatable {
+    case completed
+    case settledFailure
+    case uncertain
+    case unavailable
+}
+
+enum V3OperationReconciliationPolicy {
+    static func readback(state: String?, backendSettled: Bool?,
+                         outcomeUnknown: Bool) -> V3OperationReconciliationReadback {
+        guard let state else { return .unavailable }
+        if ["working", "awaitingPrompt", "cancelling"].contains(state) { return .uncertain }
+        guard !outcomeUnknown, backendSettled == true else { return .uncertain }
+        if state == "completed" { return .completed }
+        if ["failed", "cancelled", "timedOut", "requiresSource", "waitingForAuthentication"].contains(state) {
+            return .settledFailure
+        }
+        return .uncertain
+    }
+
+    static func mayStartNewAttempt(_ readback: V3OperationReconciliationReadback?) -> Bool {
+        readback == .settledFailure
+    }
+
+    static func recoveredTitle(_ readback: V3OperationReconciliationReadback) -> String {
+        switch readback {
+        case .completed: return "The operation completed."
+        case .settledFailure: return "The operation ended without completing."
+        case .uncertain: return "The operation result is still uncertain."
+        case .unavailable: return "No authoritative result was retained."
+        }
+    }
+
+    static func explanation(_ readback: V3OperationReconciliationReadback) -> String {
+        switch readback {
+        case .completed:
+            return "The readback shows this operation completed. Do not run it again."
+        case .settledFailure:
+            return "The readback shows this operation ended and the backend is settled. Verify the app, then start a new attempt if needed."
+        case .uncertain:
+            return "The readback could not prove the operation ended. It may still be running, so Retry remains closed."
+        case .unavailable:
+            return "Check the app on the device before starting another operation."
+        }
+    }
+}
+
 struct V3OperationFailureDetails {
     let operation: String
     let stage: String
@@ -4216,6 +4305,11 @@ struct V3OperationFailureDetails {
             ? failure.signingContext["refresh_failure_kind"] : nil
     }
 
+    var requiresReconciliation: Bool {
+        V3MutationReconciliationPolicy.requiresReadback(operation: operation, stage: stage,
+            code: code, retryable: retryable)
+    }
+
     var retryDisposition: V3RetryDisposition {
         if safeCause == CombinedFailure.SafeCause.catalogSourceUnavailable.rawValue ||
            safeCause == CombinedFailure.SafeCause.responseEncodingFailed.rawValue ||
@@ -4223,17 +4317,9 @@ struct V3OperationFailureDetails {
             return .blocked
         }
         if retryable == false { return .blocked }
-        // An installation whose *mutation* state is unknown must never offer an
-        // unconditional retry. A pre-dispatch failure (signing, provisioning,
-        // transport) is not a mutation risk, so unknown retry usefulness stays
-        // honestly unknown there.
-        let postDispatchStages: Set<String> = [CombinedFailure.Stage.installation.rawValue,
-                                               CombinedFailure.Stage.refreshVerification.rawValue,
-                                               CombinedFailure.Stage.persistence.rawValue]
-        if ["install", "update", "installURL", "installSharedIPA"].contains(operation),
-           retryable == nil, postDispatchStages.contains(stage) {
-            return .blocked
-        }
+        // A dispatched mutation whose outcome is not proven must reconcile
+        // against authoritative state before any retry.
+        if requiresReconciliation { return .blocked }
         // A readiness failure stopped before any mutation; the prerequisite must
         // be fixed first, and retrying blindly cannot help.
         if readinessKind != nil { return .prerequisite }
@@ -4376,6 +4462,9 @@ struct V3OperationFailureDetails {
         case "certificates": return "Open Certificates and review the active certificate and provisioning profile."
         case "setup": return "Open Health Check / Connection and restore the required connection."
         default:
+            if requiresReconciliation {
+                return "Check the app on the device, then reconcile this operation before trying again."
+            }
             if retryable == false {
                 return "This operation is not marked safe to retry. Check the app and signing status before running it again."
             }
@@ -8057,9 +8146,15 @@ struct V3UnifiedTabs: View {
             NavigationView { V3SignInView().environmentObject(status) }
                 .navigationViewStyle(StackNavigationViewStyle())
         }
+        // V3_PRESENTATION_OWNERSHIP_V1: while Setup is up it owns the visible
+        // screen, so it also owns issue-alert presentation (see V3IssueAlert
+        // below). Asking the root to present an alert at the same time made
+        // UIKit resolve two competing presentations by tearing the sheet down,
+        // which lost the deep-link route after the embedded service failed.
         .sheet(isPresented: $status.setupPresented, onDismiss: { routePendingCanonicalJITLessSetup() }) {
             NavigationView { V3SetupAssistantView().environmentObject(status) }
                 .navigationViewStyle(StackNavigationViewStyle())
+                .modifier(V3IssueAlert(status: status, isEnabled: status.setupPresented))
         }
         .sheet(isPresented: $status.connectionPresented) {
             NavigationView { V3ConnectionView().environmentObject(status) }
@@ -8073,41 +8168,9 @@ struct V3UnifiedTabs: View {
             NavigationView { V3PairingView().environmentObject(status) }
                 .navigationViewStyle(StackNavigationViewStyle())
         }
-        .alert(LocalizedStringKey(status.issue?.title ?? "SideStore"),
-              isPresented: Binding(get: { status.error != nil },
-                                   set: { if !$0 { status.clearIssue() } })) {
-            // V3_USER_FACING_ISSUE_V1: the primary action is the one the typed
-            // evidence supports. Connection failures open Connection Settings,
-            // and "Retry Source" re-requests sources rather than reloading status.
-            //
-            // A plain message with no structured issue has no action to offer.
-            // It used to render a button labelled "OK" that then did nothing,
-            // alongside a second "OK" that dismissed, so a refusal to work
-            // looked like a choice.
-                if let action = status.issue?.primaryAction, action != .dismiss {
-                Button(LocalizedStringKey(action.title)) {
-                    if status.performPrimaryIssueAction() {
-                        status.clearIssue()
-                    }
-                }
-            }
-            if status.hasUncertainInstallCancellation {
-                Button("Retry Cancellation") { status.retryInstallCancellation() }
-            }
-            Button("Copy Diagnostics") {
-                UIPasteboard.general.string = V3DiagnosticCopy.details(visibleMessage: status.issue?.whatHappened ?? status.error ?? "",
-                    technical: status.issue?.technicalDetails ?? status.error ?? "")
-            }
-            Button("OK", role: .cancel) { status.clearIssue() }
-        } message: {
-            VStack(alignment: .leading, spacing: 6) {
-                V3LocalizedText(status.issue?.whatHappened ?? status.error ?? "")
-                if let whatToDo = status.issue?.whatToDo, !whatToDo.isEmpty {
-                    Text("What you can do").font(.caption.weight(.semibold))
-                    V3LocalizedText(whatToDo).font(.caption)
-                }
-            }
-        }
+        // V3_PRESENTATION_OWNERSHIP_V1: the Setup sheet presents its own copy
+        // of this alert while it is up, so the root copy stays disabled then.
+        .modifier(V3IssueAlert(status: status, isEnabled: !status.setupPresented))
         .alert("SideStore", isPresented: Binding(get: { status.notice != nil }, set: { if !$0 { status.notice = nil } })) {
             Button("OK", role: .cancel) { status.notice = nil }
         } message: { V3LocalizedText(status.notice ?? "") }
@@ -8211,6 +8274,54 @@ struct V3UnifiedTabs: View {
             }
         }
         sharedModel.deepLink = url
+    }
+}
+
+// V3_PRESENTATION_OWNERSHIP_V1: one issue alert, presented by the view that
+// owns the visible screen. The root copy is disabled while the Setup sheet is
+// up, and the sheet's own copy takes over. Two copies competing at the root
+// made UIKit dismiss Setup to show the alert, so the deep-link route was lost
+// even though `[V3_SETUP] OPEN source=deep-link` had been dispatched.
+private struct V3IssueAlert: ViewModifier {
+    @ObservedObject var status: V3SideStoreStatusStore
+    let isEnabled: Bool
+
+    func body(content: Content) -> some View {
+        content.alert(LocalizedStringKey(status.issue?.title ?? "SideStore"),
+              isPresented: Binding(get: { isEnabled && status.error != nil },
+                                   set: { if !$0 { status.clearIssue() } })) {
+            // V3_USER_FACING_ISSUE_V1: the primary action is the one the typed
+            // evidence supports. Connection failures open Connection Settings,
+            // and "Retry Source" re-requests sources rather than reloading status.
+            //
+            // A plain message with no structured issue has no action to offer.
+            // It used to render a button labelled "OK" that then did nothing,
+            // alongside a second "OK" that dismissed, so a refusal to work
+            // looked like a choice.
+            if let action = status.issue?.primaryAction, action != .dismiss {
+                Button(LocalizedStringKey(action.title)) {
+                    if status.performPrimaryIssueAction() {
+                        status.clearIssue()
+                    }
+                }
+            }
+            if status.hasUncertainInstallCancellation {
+                Button("Retry Cancellation") { status.retryInstallCancellation() }
+            }
+            Button("Copy Diagnostics") {
+                UIPasteboard.general.string = V3DiagnosticCopy.details(visibleMessage: status.issue?.whatHappened ?? status.error ?? "",
+                    technical: status.issue?.technicalDetails ?? status.error ?? "")
+            }
+            Button("OK", role: .cancel) { status.clearIssue() }
+        } message: {
+            VStack(alignment: .leading, spacing: 6) {
+                V3LocalizedText(status.issue?.whatHappened ?? status.error ?? "")
+                if let whatToDo = status.issue?.whatToDo, !whatToDo.isEmpty {
+                    Text("What you can do").font(.caption.weight(.semibold))
+                    V3LocalizedText(whatToDo).font(.caption)
+                }
+            }
+        }
     }
 }
 
@@ -8487,6 +8598,7 @@ struct V3RefreshAllButton: View {
     @State private var cancellationRequested = false
     @State private var uncertaintyTicket: V3RefreshUncertaintyTicket?
     @State private var showUncertaintyAcknowledgment = false
+    @State private var showRefreshReconciliation = false
     @State private var uncertaintyNotice = ""
     @State private var showDiagnosticsPreview = false
     private let defaults = V3SharedRefreshStore.defaults
@@ -8547,6 +8659,26 @@ struct V3RefreshAllButton: View {
                                         retryFailedAttempt()
                                     }
                                     .disabled(!activeRun.isEmpty || status.presentation != nil || status.loading)
+                            }
+                            if terminalFailure.requiresReconciliation {
+                                if status.unresolvedRefreshRecoveryRunID != nil {
+                                    Button("Reconcile After Checking Device") {
+                                        showRefreshReconciliation = true
+                                    }
+                                    .confirmationDialog("Reconcile the previous refresh?",
+                                        isPresented: $showRefreshReconciliation, titleVisibility: .visible) {
+                                        Button("I checked; clear the refresh hold", role: .destructive) {
+                                            status.reconcileLostRefreshAfterDeviceCheck()
+                                        }
+                                        Button("Keep waiting", role: .cancel) {}
+                                    } message: {
+                                        Text("Only continue after confirming SideStore is no longer refreshing apps on the device.")
+                                    }
+                                } else {
+                                    Text("Check the device before starting another refresh. If SideStore reports an unresolved refresh, reconcile it from the recovery banner.")
+                                        .font(.footnote)
+                                        .foregroundColor(.orange)
+                                }
                             }
                         }
                     } else if phase == "failed", message == "Refresh did not start." + "\nError ID: SS-CMD-D047" {
@@ -9266,14 +9398,34 @@ final class V3SideStoreStatusStore: ObservableObject {
                     throw CombinedFailure(operation: "opRecoveryReconcile", stage: .command,
                         code: .staleResult, id: record.sessionID, retryable: false)
                 }
+                // The release only clears the hold. The readback of the exact
+                // session is what tells the user whether the mutation ended.
+                let readback = await operationReadback(sessionID: record.sessionID)
                 V3ServiceBridge.shared.retireReconciledOperationService(sessionID: record.sessionID)
                 unresolvedOperationRecovery = nil
-                notice = "The recovery hold was cleared after your device check."
+                notice = "The recovery hold was cleared after your device check. " +
+                    V3OperationReconciliationPolicy.recoveredTitle(readback)
                 reload()
+            } catch let failure as CombinedFailure {
+                self.error = (failure.code == .invalidConfiguration
+                    ? "SideStore rejected the reconciliation request. The hold may already be cleared; reload status before trying again."
+                    : "SideStore could not clear the recovery hold. Reconnect and try again.") +
+                    "\nError ID: SS-CMD-D002"
             } catch {
                 self.error = "SideStore could not clear the recovery hold. Reconnect and try again." + "\nError ID: SS-CMD-D002"
             }
         }
+    }
+
+    func operationReadback(sessionID: String) async -> V3OperationReconciliationReadback {
+        do {
+            let reply = try await V3ServiceBridge.shared.request(operation: "opPoll", target: sessionID)
+            guard reply["session"] as? String == sessionID,
+                  let state = reply["state"] as? String else { return .unavailable }
+            return V3OperationReconciliationPolicy.readback(state: state,
+                backendSettled: V3ServiceBridge.strictBool(reply["backendSettled"]),
+                outcomeUnknown: V3OperationReplyFieldPolicy.outcomeUnknown(reply["outcomeUnknown"]))
+        } catch { return .unavailable }
     }
 
     func resumeOperationRecovery() {
@@ -9306,8 +9458,18 @@ final class V3SideStoreStatusStore: ObservableObject {
                 if let schedulerTicket, schedulerTicket.runID == runID {
                     _ = LiveContainerAutoRefreshScheduler.acknowledgeUncertaintyAfterUserDeviceCheck(schedulerTicket)
                 }
-                notice = "The refresh hold was cleared after your device check."
+                // Report the recovered ledger state instead of claiming a
+                // renewed app: the release is a device check, not verification.
+                let record = V3SharedRefreshStore.defaults
+                    .dictionary(forKey: "liveContainerAutoRefreshRunLedger")?[runID] as? [String: Any]
+                let recoveredState = record?["state"] as? String ?? "unavailable"
+                notice = "The refresh hold was cleared after your device check. Recovered run state: \(recoveredState). No installation was repeated."
                 reload()
+            } catch let failure as CombinedFailure {
+                self.error = (failure.code == .invalidConfiguration
+                    ? "SideStore rejected the refresh reconciliation. The hold may already be cleared; reload status before trying again."
+                    : "SideStore could not clear the refresh hold. Reconnect and try again.") +
+                    "\nError ID: SS-VERIFY-D003"
             } catch {
                 self.error = "SideStore could not clear the refresh hold. Reconnect and try again." + "\nError ID: SS-VERIFY-D003"
             }
@@ -12053,12 +12215,27 @@ struct V3OperationSheet: View {
     @State private var confirmUncertainRetirement = false
     @State private var stagedIPACleaned = false
     @State private var copied = false
+    @State private var reconciliationReadback: V3OperationReconciliationReadback?
+    @State private var reconciling = false
     private var retryAllowed: Bool {
+        // After a readback that result is the only authority: a settled failure
+        // reopens a new attempt, a completed or unsettled one never does.
+        if let reconciliationReadback {
+            return state == "failed" && !isTransitioning &&
+                V3OperationReconciliationPolicy.mayStartNewAttempt(reconciliationReadback)
+        }
         guard request.operation != "legacyReplacement", !retryBlocked, !profileMutationObserved else { return false }
         if state == "requiresSource" { return sourceOffer != nil }
         if state == "cancelled" { return true }
         guard state == "failed", !isTransitioning else { return false }
         return [.allowed, .unknown].contains(failureContext.retryDisposition)
+    }
+    private var reconciliationSessionID: String? { uncertainSessionID ?? attempt.sessionID }
+    private var showsReconciliationAction: Bool {
+        guard state == "failed", !reconciling, reconciliationSessionID != nil else { return false }
+        if let reconciliationReadback,
+           [.completed, .settledFailure].contains(reconciliationReadback) { return false }
+        return needsDeviceConfirmation || failureContext.currentFailure?.requiresReconciliation == true
     }
     private var retryButtonTitle: String {
         V3OperationRetryButtonPolicy.title(state: state,
@@ -12153,10 +12330,15 @@ struct V3OperationSheet: View {
                     if !whatToDo.isEmpty {
                         Section("What you can do") {
                             V3LocalizedText(whatToDo).font(.footnote)
-                            if needsDeviceConfirmation, uncertainSessionID != nil {
+                            if showsReconciliationAction {
                                 Button("Reconcile After Checking Device") {
                                     confirmUncertainRetirement = true
                                 }
+                            }
+                            if let reconciliationReadback {
+                                V3LocalizedText(V3OperationReconciliationPolicy.explanation(reconciliationReadback))
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
                             }
                             if let destination = recoveryDestination,
                                let action = recoveryActionTitle(for: destination) {
@@ -12391,14 +12573,22 @@ struct V3OperationSheet: View {
                 failureContext.recordStartFailure(failure)
             }
             presentCurrentFailure()
-            if V3ServiceBridge.shared.hasUncertainOperationSession(generation.uuidString) ||
-                request.recoverySessionID == generation.uuidString {
+            let uncertainSession = V3ServiceBridge.shared.hasUncertainOperationSession(generation.uuidString) ||
+                request.recoverySessionID == generation.uuidString
+            // A post-dispatch failure with an unproven outcome is reconciled
+            // against the exact session even when the bridge still considers
+            // that session settled.
+            let needsReadback = failureContext.currentFailure?.requiresReconciliation == true
+            if uncertainSession || needsReadback {
                 needsDeviceConfirmation = true
-                uncertainSessionID = generation.uuidString
+                uncertainSessionID = uncertainSessionID ?? attempt.sessionID ??
+                    (backendSessionStarted ? generation.uuidString : nil)
                 retryBlocked = true
                 message = "SideStore could not confirm the current operation result." + "\nError ID: SS-CMD-D021"
                 whatToDo = "Check the device before starting another mutation. If no operation is running, use Reconcile After Checking Device."
-                technicalDetails += " backend_settled=no outcome=unknown"
+                technicalDetails += uncertainSession
+                    ? " backend_settled=no outcome=unknown"
+                    : " backend_settled=unknown outcome=unknown"
             }
         }
     }
@@ -12435,8 +12625,17 @@ struct V3OperationSheet: View {
         recordRefresh("failed", message)
     }
     private func confirmUncertainOperationAfterDeviceCheck() {
-        guard let sessionID = uncertainSessionID else { return }
+        guard let sessionID = reconciliationSessionID, !reconciling else {
+            if reconciliationSessionID == nil {
+                message = "No operation session was retained to reconcile." + "\nError ID: SS-CMD-D024"
+                whatToDo = "Check the app on the device, then dismiss and start a new operation."
+            }
+            return
+        }
         Task {
+            reconciling = true
+            defer { reconciling = false }
+            var releaseConfirmed = false
             do {
                 let reply = try await V3ServiceBridge.shared.request(operation: "opRecoveryReconcile",
                     target: sessionID, payload: ["userConfirmed": true])
@@ -12445,22 +12644,37 @@ struct V3OperationSheet: View {
                     throw CombinedFailure(operation: request.operation, stage: .command,
                         code: .staleResult, id: sessionID, retryable: false)
                 }
+                releaseConfirmed = true
             } catch {
-                message = "SideStore could not clear the recovery hold. Keep waiting and check the device again." + "\nError ID: SS-CMD-D022"
-                whatToDo = "No new operation was started. Reconnect before trying reconciliation again."
-                return
+                // The journal may already be settled. The readback below, not
+                // this release, decides whether the mutation ended.
             }
-            V3ServiceBridge.shared.retireReconciledOperationService(sessionID: sessionID)
-            uncertainSessionID = nil
-            needsDeviceConfirmation = false
-            terminalBackendSettled = true
-            retryBlocked = true
-            deviceCheckConfirmedForCompletion = false
-            finishReconciliationAfterRetirement()
+            // Authoritative readback of the exact session. It starts no work.
+            var readback: V3OperationReconciliationReadback = .unavailable
+            do {
+                let reply = try await V3ServiceBridge.shared.request(operation: "opPoll", target: sessionID)
+                if reply["session"] as? String == sessionID, let polled = reply["state"] as? String {
+                    let settled = V3ServiceBridge.strictBool(reply["backendSettled"])
+                    let unknown = V3OperationReplyFieldPolicy.outcomeUnknown(reply["outcomeUnknown"])
+                    readback = V3OperationReconciliationPolicy.readback(state: polled,
+                        backendSettled: settled, outcomeUnknown: unknown)
+                    terminalBackendSettled = settled
+                    technicalDetails += " readback_state=\(polled) backend_settled=\(settled.map { String($0) } ?? "unknown") outcome_unknown=\(unknown)"
+                }
+            } catch { }
+            reconciliationReadback = readback
+            if readback != .uncertain {
+                V3ServiceBridge.shared.retireReconciledOperationService(sessionID: sessionID)
+                uncertainSessionID = nil
+                needsDeviceConfirmation = false
+                deviceCheckConfirmedForCompletion = false
+                finishReconciliationAfterRetirement()
+            }
+            retryBlocked = !V3OperationReconciliationPolicy.mayStartNewAttempt(readback)
             status.reload()
-            message = "The previous operation result remains unknown." + "\nError ID: SS-CMD-D023"
-            whatToDo = "Reload app status, then verify the installed app before starting another operation."
-            technicalDetails += " service_retired_after_user_confirmation=yes outcome=unknown"
+            message = V3OperationReconciliationPolicy.recoveredTitle(readback) + "\nError ID: SS-CMD-D023"
+            whatToDo = V3OperationReconciliationPolicy.explanation(readback)
+            technicalDetails += " recovery_release=\(releaseConfirmed ? "confirmed" : "unavailable")"
         }
     }
     private func finishReconciliationAfterRetirement() {
@@ -12782,6 +12996,9 @@ struct V3OperationSheet: View {
     }
     private func retry() {
         guard retryAllowed, attempt.beginTransition() else { return }
+        // A prior readback described the old session; a new transition must
+        // earn its own settlement before it can authorize another attempt.
+        reconciliationReadback = nil
         let oldTask = task
         let oldSession = attempt.supersede()
         let transitionGeneration = attempt.generation
