@@ -9387,6 +9387,13 @@ final class V3SideStoreStatusStore: ObservableObject {
         }
     }
 
+    // A delayed reconciliation may only touch the recovery state it started.
+    enum V3RecoveryCompletionPolicy {
+        static func owns(current: String?, captured: String) -> Bool {
+            !captured.isEmpty && current == captured
+        }
+    }
+
     func reconcileDurableOperationAfterDeviceCheck() {
         guard let record = unresolvedOperationRecovery else { return }
         Task {
@@ -9402,16 +9409,23 @@ final class V3SideStoreStatusStore: ObservableObject {
                 // session is what tells the user whether the mutation ended.
                 let readback = await operationReadback(sessionID: record.sessionID)
                 V3ServiceBridge.shared.retireReconciledOperationService(sessionID: record.sessionID)
+                // A delayed completion never clears or overwrites a newer record.
+                guard V3RecoveryCompletionPolicy.owns(current: unresolvedOperationRecovery?.sessionID,
+                                                      captured: record.sessionID) else { return }
                 unresolvedOperationRecovery = nil
                 notice = "The recovery hold was cleared after your device check. " +
                     V3OperationReconciliationPolicy.recoveredTitle(readback)
                 reload()
             } catch let failure as CombinedFailure {
+                guard V3RecoveryCompletionPolicy.owns(current: unresolvedOperationRecovery?.sessionID,
+                                                      captured: record.sessionID) else { return }
                 self.error = (failure.code == .invalidConfiguration
                     ? "SideStore rejected the reconciliation request. The hold may already be cleared; reload status before trying again."
                     : "SideStore could not clear the recovery hold. Reconnect and try again.") +
                     "\nError ID: SS-CMD-D002"
             } catch {
+                guard V3RecoveryCompletionPolicy.owns(current: unresolvedOperationRecovery?.sessionID,
+                                                      captured: record.sessionID) else { return }
                 self.error = "SideStore could not clear the recovery hold. Reconnect and try again." + "\nError ID: SS-CMD-D002"
             }
         }
@@ -9451,6 +9465,9 @@ final class V3SideStoreStatusStore: ObservableObject {
                         code: .staleResult, id: runID, retryable: false)
                 }
                 V3ServiceBridge.shared.retireReconciledRefreshService(runID: runID)
+                // A delayed completion never clears or overwrites a newer run.
+                guard V3RecoveryCompletionPolicy.owns(current: unresolvedRefreshRecoveryRunID,
+                                                      captured: runID) else { return }
                 unresolvedRefreshRecoveryRunID = nil
                 // The same explicit device check can settle both holds, but
                 // only after a confirmed backend reply and an unchanged ticket.
@@ -9466,11 +9483,15 @@ final class V3SideStoreStatusStore: ObservableObject {
                 notice = "The refresh hold was cleared after your device check. Recovered run state: \(recoveredState). No installation was repeated."
                 reload()
             } catch let failure as CombinedFailure {
+                guard V3RecoveryCompletionPolicy.owns(current: unresolvedRefreshRecoveryRunID,
+                                                      captured: runID) else { return }
                 self.error = (failure.code == .invalidConfiguration
                     ? "SideStore rejected the refresh reconciliation. The hold may already be cleared; reload status before trying again."
                     : "SideStore could not clear the refresh hold. Reconnect and try again.") +
                     "\nError ID: SS-VERIFY-D003"
             } catch {
+                guard V3RecoveryCompletionPolicy.owns(current: unresolvedRefreshRecoveryRunID,
+                                                      captured: runID) else { return }
                 self.error = "SideStore could not clear the refresh hold. Reconnect and try again." + "\nError ID: SS-VERIFY-D003"
             }
         }
