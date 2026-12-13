@@ -63,6 +63,42 @@ struct VPNEvidenceHarness {
         precondition(summary.contains("final_admission=stop_before_mutation"))
         precondition(!summary.contains("unknown_key"))
 
+        // A foreground activation that returned with a tunnel and resumed the
+        // original request is recorded as attempted and admitted, never as
+        // not_attempted.
+        let evidence = LiveContainerNetworkPreflight.LiveContainerVPNActivationEvidence.self
+        var attempted = evidence.merged(nil, evidence.initial(tunnelPresent: false))
+        attempted = evidence.merged(attempted, evidence.foregroundRequested())
+        attempted = evidence.merged(attempted, ["app_returned": "returned", "settle_outcome": "observed"])
+        attempted = evidence.merged(attempted, evidence.resumed(tunnelPresent: true))
+        precondition(attempted["activation_requested"] == "yes")
+        precondition(attempted["activation_method"] == "url_scheme")
+        precondition(attempted["app_returned"] == "returned")
+        precondition(attempted["tunnel_observed"] == "present")
+        precondition(attempted["settle_outcome"] == "observed")
+        precondition(attempted["transport_ready"] == "owned_pipeline_pending")
+        precondition(attempted["final_admission"] == "resume_original_request")
+
+        // A tunnel that was already present needs no activation, but the same
+        // admission is recorded without claiming an attempt.
+        var alreadyPresent = evidence.merged(nil, evidence.initial(tunnelPresent: true))
+        alreadyPresent = evidence.merged(alreadyPresent, evidence.resumed(tunnelPresent: true))
+        precondition(alreadyPresent["activation_requested"] == "no")
+        precondition(alreadyPresent["activation_method"] == "none")
+        precondition(alreadyPresent["app_returned"] == "not_requested")
+        precondition(alreadyPresent["tunnel_observed"] == "present")
+        precondition(alreadyPresent["transport_ready"] == "owned_pipeline_pending")
+        precondition(alreadyPresent["final_admission"] == "resume_original_request")
+
+        // A failed preflight attempts no activation and stops before mutation.
+        var blocked = evidence.merged(nil, evidence.initial(tunnelPresent: false))
+        blocked = evidence.merged(blocked, evidence.stopped())
+        precondition(blocked["activation_requested"] == "no")
+        precondition(blocked["activation_method"] == "none")
+        precondition(blocked["app_returned"] == "not_requested")
+        precondition(blocked["tunnel_observed"] == "absent")
+        precondition(blocked["final_admission"] == "stop_before_mutation")
+
         // The real merge writes into the exact active run record, never a
         // terminal one, and keeps a bounded summary beside the fields.
         let defaults = LiveContainerAutoRefreshScheduler.defaults
@@ -153,6 +189,22 @@ class VPNActivationEvidenceTests(unittest.TestCase):
             self.assertIn('activationScalar("activation_method")', copy)
             self.assertIn('activationScalar("app_returned")', copy)
             self.assertIn('activationScalar("final_admission")', copy)
+
+    def test_recovery_records_resumed_admission(self):
+        source = self.source()
+        start = source.index("performRefreshWithVPNRecovery")
+        recovery = source[start:source.index("private static func verifyRefreshManifest", start)]
+        # A successful recovery activation must not leave the request's
+        # admission at not_attempted: the retry is admitted only after the
+        # ownership recheck.
+        self.assertIn("LiveContainerNetworkPreflight.recordResumedAdmission(runID:", recovery)
+        self.assertGreater(recovery.index("recordResumedAdmission"), recovery.index("prepareRetry:"))
+        # The admission vocabulary comes from the evidence policy, not literals.
+        preflight = source[source.index("enum LiveContainerNetworkPreflight {"):]
+        self.assertIn("LiveContainerVPNActivationEvidence.initial(tunnelPresent:", preflight)
+        self.assertIn("LiveContainerVPNActivationEvidence.foregroundRequested()", preflight)
+        self.assertIn("LiveContainerVPNActivationEvidence.resumed(tunnelPresent:", preflight)
+        self.assertIn("LiveContainerVPNActivationEvidence.stopped()", preflight)
 
     def test_setup_assistant_documents_provider_owned_configuration(self):
         shell = SHELL.read_text(encoding="utf-8")

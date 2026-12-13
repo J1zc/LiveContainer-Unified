@@ -402,3 +402,26 @@ originRows[0]["dispatched"] = "no"; originRows[0]["scope"] = "host"; originPoiso
 check(!conflictCopy(originPoisonedSummary).contains("apple_profile_origin="), "origin_target_wrong_scope_ignored")
 originRows[0]["scope"] = "nonHost"; originRows[0]["guard"] = "preservationAuthorityConflict"; originPoisonedSummary["target_diagnostics"] = originRows
 check(!conflictCopy(originPoisonedSummary).contains("apple_profile_origin="), "origin_target_wrong_guard_ignored")
+
+// V3_PROFILE_SELECTION_EVIDENCE_V1: the bounded ps1 row is a genuine identity
+// set comparison, not an arithmetic difference of inventory sizes.
+func selectionWire(expected: Int, actual: Int, matched: Int, missing: Int,
+                   unexpected: Int, duplicated: Int) -> String {
+    "ps1|expected=\(expected)|actual=\(actual)|matched=\(matched)|missing=\(missing)|unexpected=\(unexpected)|duplicated=\(duplicated)|identity=unexpectedInstalled|cached=2026-12-17T00:00:00Z|authoritative=unavailable|source=cachedOnly|at=2026-12-11T12:00:00Z|certificate=valid|preservation=notApplicable"
+}
+let equalCountDifference = selectionWire(expected: 5, actual: 5, matched: 4, missing: 1, unexpected: 0, duplicated: 1)
+let parsedEqualCount = V3ProfileSelectionEvidence(equalCountDifference)!
+check(parsedEqualCount.missing == 1 && parsedEqualCount.missing != max(0, parsedEqualCount.expected - parsedEqualCount.actual), "selection_set_difference_when_counts_equal")
+check(parsedEqualCount.isConsistent(withRejection: "installedExtensionKeyMissing") && parsedEqualCount.isConsistent(withRejection: "installedExtensionDuplicate"), "selection_equal_count_names_conditions")
+let countDerivedWire = "ps1|expected=5|actual=5|missing=0|unexpected=0|identity=unexpectedInstalled|cached=2026-12-17T00:00:00Z|authoritative=unavailable|source=cachedOnly|at=2026-12-11T12:00:00Z|certificate=valid|preservation=notApplicable"
+check(V3ProfileSelectionEvidence(countDerivedWire) == nil, "selection_count_derived_wire_rejected")
+let installedTokens = ["installedExtensionKeyMissing", "installedExtensionSignedIDMismatch", "installedExtensionDuplicate"]
+check(Set(installedTokens).count == 3 && Set(installedTokens.compactMap { V3ProfileSelectionInvariant(rawValue: $0)?.explanation }).count == 3, "selection_installed_tokens_distinct")
+check(CombinedFailure.selectionRejectionKinds.isSuperset(of: Set(installedTokens)), "selection_installed_tokens_finite")
+var setContext = ["refresh_failure_kind": "invalidParameters", "local_precondition": "unexpectedProfileKeys", "refresh_target_scope": "nonHost", "profile_selection_rejection": "installedExtensionKeyMissing", "profile_selection_evidence": equalCountDifference]
+check(CombinedFailure.validatedSigningContext(setContext)?["profile_selection_evidence"] == equalCountDifference, "selection_set_evidence_accepted")
+setContext["profile_selection_evidence"] = countDerivedWire
+check(CombinedFailure.validatedSigningContext(setContext)?["profile_selection_evidence"] == nil, "selection_count_derived_evidence_dropped")
+setContext["profile_selection_evidence"] = selectionWire(expected: 5, actual: 5, matched: 5, missing: 0, unexpected: 0, duplicated: 0)
+setContext["profile_selection_rejection"] = "installedExtensionKeyMissing"
+check(CombinedFailure.validatedSigningContext(setContext)?["profile_selection_evidence"] == nil, "selection_evidence_token_mismatch_dropped")
