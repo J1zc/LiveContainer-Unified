@@ -32,6 +32,16 @@ def validate_retry_admission(shell):
     expected = {'request.operation != "legacyReplacement"', '!retryBlocked', '!profileMutationObserved'}
     if len(conditions) != len(expected) or set(conditions) != expected:
         raise AssertionError('Retry admission must retain replacement, uncertainty and mutation exclusions')
+    readback = retry.index('if let reconciliationReadback')
+    if 'guard !reconciling else { return false }' not in retry[:readback]:
+        raise AssertionError('Reconciliation retry admission must require no active reconciliation')
+    override = block(retry, 'if let reconciliationReadback')
+    for condition in ['readbackSessionID == reconciliationSessionID',
+                      'reconciliationReadbackGeneration == reconciliationGeneration',
+                      'state == "failed"', '!isTransitioning',
+                      'V3OperationReconciliationPolicy.mayStartNewAttempt(reconciliationReadback)']:
+        if condition not in override:
+            raise AssertionError('Reconciliation retry admission must require ' + condition)
     return retry
 
 class RefreshTruthTests(unittest.TestCase):
@@ -75,6 +85,13 @@ class RefreshTruthTests(unittest.TestCase):
                     validate_retry_admission(changed)
         with self.assertRaisesRegex(AssertionError, 'fail-closed guard'):
             validate_retry_admission(retry.replace('else { return false }', 'else { return true }', 1))
+        for condition in ['!reconciling', 'readbackSessionID == reconciliationSessionID',
+                          'reconciliationReadbackGeneration == reconciliationGeneration',
+                          'V3OperationReconciliationPolicy.mayStartNewAttempt(reconciliationReadback)']:
+            with self.subTest(missing_reconciliation_condition=condition):
+                changed = retry.replace(condition, 'true', 1)
+                with self.assertRaisesRegex(AssertionError, 'Reconciliation retry admission must require'):
+                    validate_retry_admission(changed)
         self.assertIn('outcomeUnknown: V3OperationReplyFieldPolicy.outcomeUnknown(reply["outcomeUnknown"]) || profileMutationObserved', shell)
         self.assertIn('if let outcome = directRenewalOutcome, !outcome.isVerified', shell)
         hooks = (ROOT/'SideStoreSupport/SideStoreHooks.m').read_text()
@@ -133,6 +150,108 @@ class RefreshTruthTests(unittest.TestCase):
                         if isinstance(child,dict): visit(child)
                 visit(unit)
         self.assertEqual(len(keys),len(set(keys)))
+
+    @unittest.skipUnless(shutil.which('swiftc'), 'Native Swift execution required on macOS CI')
+    def test_reconciliation_retry_admission_executes(self):
+        source, shell = SUPPORT.read_text(), SHELL.read_text()
+        program = 'import Foundation\n' + '\n'.join([
+            block(source, 'enum V3OperationReconciliationReadback'),
+            block(source, 'enum V3OperationReconciliationPolicy'),
+            block(source, 'enum V3RetryDisposition'),
+        ]) + '''
+struct RetryRequest { let operation: String }
+struct RetryAttempt { var sessionID: String? }
+struct RetryFailureContext { var retryDisposition: V3RetryDisposition }
+struct RetrySheet {
+    var request = RetryRequest(operation: "refresh")
+    var retryBlocked = false
+    var profileMutationObserved = false
+    var state = "failed"
+    var isTransitioning = false
+    var reconciling = false
+    var reconciliationReadback: V3OperationReconciliationReadback?
+    var reconciliationReadbackSessionID: String?
+    var reconciliationReadbackGeneration: UInt64 = 0
+    var reconciliationGeneration: UInt64 = 0
+    var uncertainSessionID: String?
+    var attempt = RetryAttempt(sessionID: "SESSION-A")
+    var sourceOffer: [String: String]?
+    var failureContext = RetryFailureContext(retryDisposition: .allowed)
+''' + '\n'.join([
+            block(shell, 'private var reconciliationSessionID: String?'),
+            block(shell, 'private var retryAllowed: Bool'),
+        ]) + r'''
+}
+extension RetrySheet {
+    var admitted: Bool { retryAllowed }
+}
+var failures = 0
+func checkAdmission(_ name: String, _ expected: Bool, _ configure: (inout RetrySheet) -> Void) {
+    var sheet = RetrySheet()
+    configure(&sheet)
+    let actual = sheet.admitted
+    if actual == expected { print("PASS \(name)") } else {
+        print("FAIL \(name) expected=\(expected) actual=\(actual)")
+        failures += 1
+    }
+}
+checkAdmission("blocked_while_uncertain", false) {
+    $0.reconciliationReadback = .uncertain
+    $0.reconciliationReadbackSessionID = "SESSION-A"
+}
+checkAdmission("allowed_after_settled_failure", true) {
+    $0.reconciliationReadback = .settledFailure
+    $0.reconciliationReadbackSessionID = "SESSION-A"
+}
+checkAdmission("blocked_after_completed", false) {
+    $0.reconciliationReadback = .completed
+    $0.reconciliationReadbackSessionID = "SESSION-A"
+}
+checkAdmission("blocked_after_unavailable", false) {
+    $0.reconciliationReadback = .unavailable
+    $0.reconciliationReadbackSessionID = "SESSION-A"
+}
+checkAdmission("blocked_for_legacy_replacement", false) {
+    $0.request = RetryRequest(operation: "legacyReplacement")
+    $0.reconciliationReadback = .settledFailure
+    $0.reconciliationReadbackSessionID = "SESSION-A"
+}
+checkAdmission("blocked_after_profile_mutation", false) {
+    $0.profileMutationObserved = true
+    $0.reconciliationReadback = .settledFailure
+    $0.reconciliationReadbackSessionID = "SESSION-A"
+}
+checkAdmission("blocked_while_retry_blocked", false) {
+    $0.retryBlocked = true
+    $0.reconciliationReadback = .settledFailure
+    $0.reconciliationReadbackSessionID = "SESSION-A"
+}
+checkAdmission("blocked_while_reconciling", false) {
+    $0.reconciling = true
+    $0.reconciliationReadback = .settledFailure
+    $0.reconciliationReadbackSessionID = "SESSION-A"
+}
+checkAdmission("blocked_for_stale_readback", false) {
+    $0.reconciliationGeneration = 1
+    $0.reconciliationReadback = .settledFailure
+    $0.reconciliationReadbackSessionID = "SESSION-A"
+}
+checkAdmission("blocked_for_other_session_readback", false) {
+    $0.reconciliationReadback = .settledFailure
+    $0.reconciliationReadbackSessionID = "SESSION-B"
+}
+if failures == 0 { print("RETRY_ADMISSION_RUNTIME_PASS") }
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve(); swift = root/'main.swift'; binary = root/'retry-admission'
+            swift.write_text(program)
+            compiled = subprocess.run(['swiftc', str(swift), '-o', str(binary)],
+                                      capture_output=True, text=True, timeout=120)
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + '\n' + compiled.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + '\n' + result.stderr)
+            self.assertIn('RETRY_ADMISSION_RUNTIME_PASS', result.stdout)
+            print(result.stdout)
 
     @unittest.skipUnless(shutil.which('swiftc'), 'Native Swift execution required on macOS CI')
     def test_actual_source_runtime(self):

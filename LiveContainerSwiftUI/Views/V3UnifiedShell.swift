@@ -12237,15 +12237,27 @@ struct V3OperationSheet: View {
     @State private var stagedIPACleaned = false
     @State private var copied = false
     @State private var reconciliationReadback: V3OperationReconciliationReadback?
+    @State private var reconciliationReadbackSessionID: String?
+    @State private var reconciliationReadbackGeneration: UInt64 = 0
+    @State private var reconciliationGeneration: UInt64 = 0
     @State private var reconciling = false
     private var retryAllowed: Bool {
-        // After a readback that result is the only authority: a settled failure
-        // reopens a new attempt, a completed or unsettled one never does.
-        if let reconciliationReadback {
-            return state == "failed" && !isTransitioning &&
-                V3OperationReconciliationPolicy.mayStartNewAttempt(reconciliationReadback)
-        }
         guard request.operation != "legacyReplacement", !retryBlocked, !profileMutationObserved else { return false }
+        // A readback is evidence about one session; it never authorizes a retry
+        // while a reconciliation is still in flight.
+        guard !reconciling else { return false }
+        if let reconciliationReadback {
+            // Only a current, settled terminal readback for the exact session
+            // this sheet owns reopens a new attempt. Completed and unsettled
+            // readbacks never do, and a delayed readback from a superseded
+            // recovery is rejected by its generation.
+            guard let readbackSessionID = reconciliationReadbackSessionID,
+                  readbackSessionID == reconciliationSessionID,
+                  reconciliationReadbackGeneration == reconciliationGeneration,
+                  state == "failed", !isTransitioning,
+                  V3OperationReconciliationPolicy.mayStartNewAttempt(reconciliationReadback) else { return false }
+            return true
+        }
         if state == "requiresSource" { return sourceOffer != nil }
         if state == "cancelled" { return true }
         guard state == "failed", !isTransitioning else { return false }
@@ -12653,6 +12665,7 @@ struct V3OperationSheet: View {
             }
             return
         }
+        let generation = reconciliationGeneration
         Task {
             reconciling = true
             defer { reconciling = false }
@@ -12672,6 +12685,8 @@ struct V3OperationSheet: View {
             }
             // Authoritative readback of the exact session. It starts no work.
             var readback: V3OperationReconciliationReadback = .unavailable
+            var readbackSettled: Bool?
+            var readbackDetails = ""
             do {
                 let reply = try await V3ServiceBridge.shared.request(operation: "opPoll", target: sessionID)
                 if reply["session"] as? String == sessionID, let polled = reply["state"] as? String {
@@ -12679,11 +12694,18 @@ struct V3OperationSheet: View {
                     let unknown = V3OperationReplyFieldPolicy.outcomeUnknown(reply["outcomeUnknown"])
                     readback = V3OperationReconciliationPolicy.readback(state: polled,
                         backendSettled: settled, outcomeUnknown: unknown)
-                    terminalBackendSettled = settled
-                    technicalDetails += " readback_state=\(polled) backend_settled=\(settled.map { String($0) } ?? "unknown") outcome_unknown=\(unknown)"
+                    readbackSettled = settled
+                    readbackDetails = " readback_state=\(polled) backend_settled=\(settled.map { String($0) } ?? "unknown") outcome_unknown=\(unknown)"
                 }
             } catch { }
+            // A delayed readback from a recovery that a newer transition
+            // superseded must not release or overwrite the current attempt.
+            guard reconciliationGeneration == generation else { return }
+            if let readbackSettled { terminalBackendSettled = readbackSettled }
+            technicalDetails += readbackDetails
             reconciliationReadback = readback
+            reconciliationReadbackSessionID = sessionID
+            reconciliationReadbackGeneration = generation
             // Only a proven terminal readback releases uncertainty ownership.
             // An unavailable or uncertain result must keep the exact session
             // marked so no other surface can admit a new mutation.
@@ -13025,7 +13047,10 @@ struct V3OperationSheet: View {
         guard retryAllowed, attempt.beginTransition() else { return }
         // A prior readback described the old session; a new transition must
         // earn its own settlement before it can authorize another attempt.
+        reconciliationGeneration &+= 1
         reconciliationReadback = nil
+        reconciliationReadbackSessionID = nil
+        reconciliationReadbackGeneration = 0
         let oldTask = task
         let oldSession = attempt.supersede()
         let transitionGeneration = attempt.generation
