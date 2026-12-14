@@ -31,6 +31,9 @@ with tempfile.TemporaryDirectory() as d:
         assert g.block(service, anchor) in generated_service, anchor
     for anchor in ['enum V3CatalogRequestContext {', 'public static func validatedSigningContext(', 'public static func decode(']:
         assert g.block(host, anchor) in generated_host, anchor
+    # Both executables compose the real host-owned parser, not a fixture model.
+    for text in [generated_service, generated_host]:
+        assert g.block(host, 'public struct V3ProfileSelectionEvidence:') in text
     for anchor in ['enum V3AuthFailureDiagnosticsPolicy {', 'static func failureDetails(from failure: [String: Any])', 'enum V3AuthTimeoutDiagnosticRetentionPolicy {']:
         assert g.block(ui, anchor) in generated_host, anchor
     assert g.block((sign/'Sources/Constants.swift').read_text(), 'public enum GrandSlam {') in generated_service

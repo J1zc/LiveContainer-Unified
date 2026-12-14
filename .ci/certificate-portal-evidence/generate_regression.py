@@ -98,7 +98,7 @@ def generate_variant(root, support_root, output, variant, wire):
     assert len(limit) == 1 and operations
     primitive = 'enum V3WireContract {\n' + limit[0] + '\n' + operations.group(0) + '\n'
     primitive += block(contract, 'static func strictBool(') + '\n' + block(contract, 'static func strictInt(') + '\n}\n'
-    shared = PRELUDE + wire.pure_model(service) + '\n' + primitive
+    shared = PRELUDE + wire.profile_selection_closure(wire.pure_model(service), host) + '\n' + primitive
     common = shared + sources['doubles'] + '\n'
     for anchor in ['public enum DeveloperPortalError:', 'public struct AuthenticationResponseContext:', 'public enum ServerError:']:
         common += block(sources['errors'], anchor) + '\n'
