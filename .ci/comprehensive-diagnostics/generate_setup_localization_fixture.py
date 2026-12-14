@@ -125,7 +125,10 @@ PRESERVATION_LOCALIZATION_KEYS = PRESERVATION_DIAGNOSTIC_KEYS | set(LOCAL_REFRES
 PROFILE_SELECTION_DIAGNOSTIC_KEYS = {
     "Two extensions of this app resolve to the same profile identity. No installation was started.",
     "An installed extension does not match the extension identity being refreshed. No installation was started.",
+    "An installed extension has no matching target extension key. No installation was started.",
+    "An installed extension's signed identity does not match the extension being refreshed. No installation was started.",
     "An extension profile refers to an extension that is no longer part of the app. No installation was started.",
+    "More than one installed extension resolves to the same extension key. No installation was started.",
     "More than one profile was supplied for the same extension identity. No installation was started.",
     "The supplied profiles do not match the app and extension identities being refreshed. No installation was started."
 }

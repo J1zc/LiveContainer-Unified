@@ -104750,6 +104750,111 @@
         }
       }
     },
+    "An installed extension has no matching target extension key. No installation was started.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An installed extension has no matching target extension key. No installation was started."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "להרחבה מותקנת אין מפתח הרחבה מטרה תואם. לא החלה התקנה."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "У установленного расширения нет соответствующего ключа целевого расширения. Установка не начиналась."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安装的扩展没有匹配的目标扩展键。未开始安装。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安裝的擴充功能沒有相符的目標擴充功能鍵。未開始安裝。"
+          }
+        }
+      }
+    },
+    "An installed extension's signed identity does not match the extension being refreshed. No installation was started.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An installed extension's signed identity does not match the extension being refreshed. No installation was started."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "הזהות החתומה של הרחבה מותקנת אינה תואמת להרחבה שמתרעננת. לא החלה התקנה."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Подписанный идентификатор установленного расширения не совпадает с обновляемым расширением. Установка не начиналась."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安装扩展的签名身份与正在刷新的扩展不匹配。未开始安装。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安裝擴充功能的簽署身分與正在重新整理的擴充功能不符。未開始安裝。"
+          }
+        }
+      }
+    },
+    "More than one installed extension resolves to the same extension key. No installation was started.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More than one installed extension resolves to the same extension key. No installation was started."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "יותר מהרחבה מותקנת אחת ממופה לאותו מפתח הרחבה. לא החלה התקנה."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Несколько установленных расширений соответствуют одному ключу расширения. Установка не начиналась."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多个已安装扩展解析为同一扩展键。未开始安装。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多個已安裝擴充功能解析為同一擴充功能鍵。未開始安裝。"
+          }
+        }
+      }
+    },
     "Auto Connect": {
       "extractionState": "manual",
       "localizations": {
