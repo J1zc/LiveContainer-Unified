@@ -2641,9 +2641,8 @@ struct V3RefreshAllAttemptState {
             var reason = Self.targetReason(guardToken: guardToken, failureKind: failureKind,
                 renewal: renewal, certificate: certificate,
                 acknowledged: acknowledged, dispatched: dispatched)
-            // V3_PROFILE_SELECTION_EVIDENCE_V1: name the exact five-way
-            // invariant instead of collapsing every unexpectedProfileKeys
-            // guard into S35.
+            // V3_PROFILE_SELECTION_EVIDENCE_V1: name the exact invariant
+            // instead of collapsing every unexpectedProfileKeys guard into S35.
             if guardToken == "unexpectedProfileKeys",
                let rejection = diagnostic["selectionRejection"] as? String,
                let invariant = V3ProfileSelectionInvariant(rawValue: rejection) {
