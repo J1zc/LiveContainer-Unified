@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import SideStoreSupport
 
 protocol InstallAnotherLCButtonDelegate {
     func installAnotherLC(name: String) async
