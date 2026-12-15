@@ -4207,8 +4207,13 @@ enum V3MutationReconciliationPolicy {
     /// A plain non-retryable failure without one of those lifecycle codes is
     /// settled evidence and needs no readback.
     static func requiresReadback(operation: String, stage: String,
-                                 code: String, retryable: Bool?) -> Bool {
+                                 code: String, retryable: Bool?,
+                                 installEvidence: V3InstallEvidence? = nil) -> Bool {
         guard isMutation(operation) else { return false }
+        // V3_INSTALL_EVIDENCE_WIRE_V1: the owned install record decides when it
+        // is present. A proven pre-dispatch failure needs no device readback;
+        // every other state (blocked or unknown) stays fail-closed.
+        if let installEvidence { return installEvidence.retry != .notRequired }
         // A command-stage timeout or interruption can also be a lost dispatch
         // reply: the request left the host but no session was bound.
         let postDispatch = postDispatchStages.contains(stage) ||
@@ -4286,6 +4291,9 @@ struct V3OperationFailureDetails {
     // A finite readiness observation (LocalDevVPN / transport / peer), kept so
     // the UI can offer the right prerequisite action instead of a generic retry.
     let readinessKind: String?
+    // V3_INSTALL_EVIDENCE_WIRE_V1: bounded install boundary and mutation
+    // lifecycle, decoded from the service reply.
+    let installContext: V3InstallEvidence?
 
     init(_ failure: CombinedFailure) {
         operation = failure.operation
@@ -4302,11 +4310,12 @@ struct V3OperationFailureDetails {
         technical = failure.technicalDetails
         readinessKind = failure.sourceStep == .refreshReadiness
             ? failure.signingContext["refresh_failure_kind"] : nil
+        installContext = failure.installContext
     }
 
     var requiresReconciliation: Bool {
         V3MutationReconciliationPolicy.requiresReadback(operation: operation, stage: stage,
-            code: code, retryable: retryable)
+            code: code, retryable: retryable, installEvidence: installContext)
     }
 
     var retryDisposition: V3RetryDisposition {
@@ -4315,10 +4324,21 @@ struct V3OperationFailureDetails {
            safeCause == CombinedFailure.SafeCause.responseTooLarge.rawValue {
             return .blocked
         }
+        // An install record that cannot prove a pre-dispatch failure never
+        // reopens Retry, even when the legacy retryable field is absent.
+        if let installContext, installContext.retry != .notRequired { return .blocked }
         if retryable == false { return .blocked }
         // A dispatched mutation whose outcome is not proven must reconcile
         // against authoritative state before any retry.
         if requiresReconciliation { return .blocked }
+        if let installContext {
+            switch installContext.recovery {
+            case .checkConnection, .rebuildPackage, .reviewProvisioning, .reviewSigning:
+                return .prerequisite
+            case .reconcileDevice: return .blocked
+            case .reloadStatus: return .unknown
+            }
+        }
         // A readiness failure stopped before any mutation; the prerequisite must
         // be fixed first, and retrying blindly cannot help.
         if readinessKind != nil { return .prerequisite }
@@ -4368,6 +4388,9 @@ struct V3OperationFailureDetails {
         if sourceStep == CombinedFailure.SourceStep.certificateValidation.rawValue ||
            safeCause == CombinedFailure.SafeCause.certificateUnavailable.rawValue {
             return "certificates"
+        }
+        if let installContext, let destination = installContext.recovery.destination {
+            return destination
         }
         if readinessKind != nil { return "connection" }
         return nil
@@ -16171,6 +16194,7 @@ struct V3DeveloperServicesView: View {
     @State private var teams: [[String: String]] = []
     @State private var devices: [[String: String]] = []
     @State private var appIDs: [V3DeveloperAppID] = []
+    @State private var capacity: V3DeveloperCapacity?
     @State private var groups: [[String: String]] = []
     @State private var profiles: [[String: Any]] = []
     @State private var message = ""
@@ -16195,6 +16219,21 @@ struct V3DeveloperServicesView: View {
                     .disabled(!V3DeveloperDataActionAvailabilityPolicy.isEnabled(
                         authenticated: status.authenticated, isLoading: loading || status.loading))
                     .accessibilityHint("Sign in with Apple ID before loading developer data.")
+            }
+            Section {
+                if let capacity {
+                    capacityRow("Account Type", capacity.accountType.capitalized)
+                    capacityRow("App ID Limit", capacity.applicableLimit.map { "\($0) per 7-day window" } ?? "Not published by Apple")
+                    capacityRow("Registered App IDs", capacityRegisteredText(capacity))
+                    capacityRow("Available App IDs", capacityAvailabilityText(capacity))
+                    capacityRow("Active Sideloaded Apps", capacityActiveText(capacity))
+                    capacityRow("Inventory", capacityInventoryText(capacity))
+                } else {
+                    Text(loading ? "Loading capacity..." : "Capacity unavailable. Reload Developer Data to read Apple's inventory.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+            } footer: {
+                Text("Available is an upper bound: expired or deleted App IDs may still occupy a slot. Apple does not publish a paid-account App ID limit.")
             }
             simpleSection("Teams", rows: teams.map { "\($0["name"] ?? "") (\($0["identifier"] ?? ""))" })
             simpleSection("Devices", rows: devices.map { "\($0["name"] ?? "") · \($0["identifier"] ?? "")" })
@@ -16268,6 +16307,50 @@ struct V3DeveloperServicesView: View {
             reloadTicket &+= 1
         }
     }
+    private func capacityRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+            Spacer(minLength: 12)
+            Text(value).foregroundColor(.secondary).multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func capacityRegisteredText(_ capacity: V3DeveloperCapacity) -> String {
+        guard let registered = capacity.registeredAppIDs else { return "Unavailable" }
+        if let expired = capacity.expiredAppIDs, expired > 0 {
+            return "\(registered) (\(expired) expired)"
+        }
+        return "\(registered)"
+    }
+
+    private func capacityAvailabilityText(_ capacity: V3DeveloperCapacity) -> String {
+        switch capacity.availability {
+        case .exact(let value): return "\(value)"
+        case .upperBound(let value): return "Up to \(value)"
+        case .unknown: return "Unknown"
+        }
+    }
+
+    private func capacityActiveText(_ capacity: V3DeveloperCapacity) -> String {
+        guard let usage = capacity.activeAppUsage else { return "Unknown" }
+        guard let limit = capacity.activeAppLimit else {
+            return "\(usage) active (no limit reported)"
+        }
+        return "\(usage) of \(limit)"
+    }
+
+    private func capacityInventoryText(_ capacity: V3DeveloperCapacity) -> String {
+        let state: String
+        switch capacity.authority(at: Date()) {
+        case .authoritative: state = "Authoritative"
+        case .cached: state = "Cached"
+        case .stale: state = "Stale"
+        case .unavailable: state = "Unavailable"
+        }
+        guard let observedAt = capacity.observedAt else { return state }
+        return state + " · synced " + observedAt.formatted(date: .omitted, time: .shortened)
+    }
+
     private func simpleSection(_ title: String, rows: [String]) -> some View {
         Section(V3Localization.format("%@ (%@)", V3Localization.text(title, language: .resolve(displayLocale.identifier)), String(rows.count), language: .resolve(displayLocale.identifier))) {
             if loading { ProgressView() }
@@ -16324,12 +16407,15 @@ struct V3DeveloperServicesView: View {
             teams = strings(teamsResult, key: "teams")
             devices = strings(devicesResult, key: "devices")
             appIDs = (appIDsResult["appIDs"] as? [[String: Any]] ?? []).compactMap(V3DeveloperAppID.init)
+            capacity = (appIDsResult["capacity"] as? [String: Any]).flatMap(V3DeveloperCapacity.init)
             groups = strings(groupsResult, key: "groups")
             profiles = profilesResult["profiles"] as? [[String: Any]] ?? []
             message = ""
             loading = false
         } catch {
             guard ticket == reloadTicket else { return }
+            // Keep the last inventory visible, but never as authoritative.
+            if let capacity { self.capacity = capacity.withAuthority(.stale) }
             message = V3FailureGuidance.message(error)
             loading = false
         }
@@ -16339,6 +16425,7 @@ struct V3DeveloperServicesView: View {
         teams = []
         devices = []
         appIDs = []
+        capacity = nil
         groups = []
         profiles = []
         message = ""
