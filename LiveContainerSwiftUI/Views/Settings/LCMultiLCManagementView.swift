@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import SideStoreSupport
 
 protocol InstallAnotherLCButtonDelegate {
     func installAnotherLC(name: String) async
@@ -78,6 +79,7 @@ struct LCMultiLCManagementView : View, InstallAnotherLCButtonDelegate {
     @State private var shareURL : URL? = nil
     @StateObject private var installLC2Alert = AlertHelper<Int>()
     @State private var launchPriorityItems: [LaunchPriorityLC] = []
+    @State private var installPreflight: V3CloneInstallPreflight?
 
     let storeName = LCUtils.getStoreName()
 
@@ -127,6 +129,16 @@ struct LCMultiLCManagementView : View, InstallAnotherLCButtonDelegate {
                     Text("lc.settings.multiLCInstall.installWithBuiltInSideStore".loc)
                 }
             }
+
+            // Read-only refresh when the inventory is stale or the account's
+            // limit is unknown. It never registers or deletes anything.
+            if installPreflight?.offersRefresh == true {
+                Button {
+                    installLC2Alert.close(result: 3)
+                } label: {
+                    Text("Refresh Capacity")
+                }
+            }
             
             Button {
                 installLC2Alert.close(result: 1)
@@ -138,7 +150,8 @@ struct LCMultiLCManagementView : View, InstallAnotherLCButtonDelegate {
                 installLC2Alert.close(result: 0)
             }
         } message: {
-            Text("lc.settings.multiLCInstallAlertDesc %@".localizeWithFormat(storeName))
+            Text("lc.settings.multiLCInstallAlertDesc %@".localizeWithFormat(storeName)
+                 + (installPreflight.map { "\n\n" + $0.summary } ?? ""))
         }
         .sheet(isPresented: $showShareSheet) {
             if let shareURL = shareURL {
@@ -188,14 +201,64 @@ struct LCMultiLCManagementView : View, InstallAnotherLCButtonDelegate {
         LCUtils.appGroupUserDefault.set(launchPriorityItems.map(\.scheme), forKey: multiLCLaunchPriorityKey)
     }
 
+    // Read-only inventory read. Failure is reported as unavailable, never as
+    // zero registered App IDs.
+    private func readCloneCapacity() async -> (capacity: V3DeveloperCapacity?, registered: [String]?, expired: Set<String>) {
+        do {
+            let reply = try await V3ServiceBridge.shared.request(operation: "devAppIDs")
+            let capacity = (reply["capacity"] as? [String: Any]).flatMap(V3DeveloperCapacity.init)
+            guard let rows = reply["appIDs"] as? [[String: Any]] else { return (capacity, nil, []) }
+            let now = Date()
+            let registered = rows.compactMap { $0["bundleID"] as? String }
+            let expired = Set(rows.compactMap { row -> String? in
+                guard let bundleID = row["bundleID"] as? String,
+                      let date = row["expirationDate"] as? Date,
+                      date.timeIntervalSinceReferenceDate.isFinite, date <= now else { return nil }
+                return bundleID.lowercased()
+            })
+            return (capacity, registered, expired)
+        } catch {
+            return (nil, nil, [])
+        }
+    }
+
+    private func makeInstallPreflight(name: String) async -> V3CloneInstallPreflight {
+        let read = await readCloneCapacity()
+        return V3CloneInstallPreflightPolicy.evaluate(cloneName: name,
+            capacity: read.capacity, registeredBundleIDs: read.registered,
+            expiredBundleIDs: read.expired,
+            extensionIdentifiers: LCClonePackaging.generatedCloneExtensionIdentifiers)
+    }
+
     func installAnotherLC(name: String) async {
         if !LCUtils.isAppGroupAltStoreLike() {
             errorInfo = "lc.settings.unsupportedInstallMethod".loc
             errorShow = true
             return;
         }
-        
-        guard let result = await installLC2Alert.open(), result != 0 else {
+
+        var result: Int?
+        if UserDefaults.sideStoreExist() {
+            while true {
+                let preflight = await makeInstallPreflight(name: name)
+                installPreflight = preflight
+                // A definitive capacity shortfall stops before packaging or
+                // staging, so no avoidable portal mutation or file work runs.
+                if preflight.blocks {
+                    errorInfo = preflight.summary
+                    errorShow = true
+                    installPreflight = nil
+                    return
+                }
+                result = await installLC2Alert.open()
+                installPreflight = nil
+                if result == 3 { continue }
+                break
+            }
+        } else {
+            result = await installLC2Alert.open()
+        }
+        guard let result, result != 0 else {
             return
         }
         

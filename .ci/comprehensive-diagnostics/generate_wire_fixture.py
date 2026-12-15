@@ -15,6 +15,23 @@ def pure_model(source):
     last=block(source,'public enum V3DiagnosticPresentation {')
     return source[start:source.index(last,start)+len(last)]
 
+def profile_selection_closure(model, host):
+    # The shared model spans both owners: SideStore declares the rejection
+    # invariant, LiveContainer owns the evidence parser it names. Compose the
+    # maintained declarations only when the model references them but does not
+    # already carry them; never substitute a fixture-local model. Repeat to a
+    # fixed point because each declaration names the other.
+    declarations=(('V3ProfileSelectionInvariant','public enum V3ProfileSelectionInvariant:'),
+                  ('V3ProfileSelectionEvidence','public struct V3ProfileSelectionEvidence:'))
+    added=True
+    while added:
+        added=False
+        for name,signature in declarations:
+            if name in model and signature not in model:
+                model+='\n'+block(host,signature)+'\n'
+                added=True
+    return model
+
 
 # No app, authentication, credential, filesystem or native behavior in these boundaries.
 MAPPER_BOUNDARY_DOUBLES = r"""
@@ -86,7 +103,7 @@ def main():
     operations=re.search(r'    static let operations: Set<String> = \[.*?\]', wire, re.S)
     assert operations is not None
     primitive='enum V3WireContract {\n'+limit[0]+'\n'+operations.group(0)+'\n'+block(wire,'static func strictBool(')+'\n'+block(wire,'static func strictInt(')+'\n}\n'
-    service=prelude+pure_model(s['service'])+'\n'+primitive
+    service=prelude+profile_selection_closure(pure_model(s['service']), s['host'])+'\n'+primitive
     for anchor in ['enum V3AuthFailureDiagnosticsPolicy {','enum V3ResponseClassifier {','struct V3EncodedServiceResponse {','enum V3ResponseEncoder {']:
         service+=block(s['service'],anchor)+'\n'
     # Actual public constants are extracted, never substituted or used for requests.

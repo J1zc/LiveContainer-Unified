@@ -14,6 +14,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+# The imported SS boundary contract completes its shared model from the host.
+os.environ.setdefault('V3_HOST_SOURCE_ROOT', str(ROOT))
 SS = Path(os.environ.get('V3_SIDESTORE_SOURCE_ROOT', str(ROOT.parent / 'SideStore')))
 if not SS.is_dir() and (ROOT.parent / 'SS').is_dir():
     SS = ROOT.parent / 'SS'
@@ -26,8 +28,23 @@ def generate_sources():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     ss_app = (SS / 'AltStore/AppDelegate.swift').read_text()
+    support_path = ROOT / 'SideStoreSupport/SideStore.swift'
+    support_text = support_path.read_text()
     boundary, inputs = module.generate_source(SS)
     producer = module.common(ss_app) + boundary
+    # The shared model spans both owners: SideStore declares the rejection
+    # invariant, LiveContainer owns the evidence parser it names. Compose the
+    # maintained declarations, never a fixture-local model. Repeat to a fixed
+    # point because each declaration names the other.
+    declarations = (('V3ProfileSelectionInvariant', 'public enum V3ProfileSelectionInvariant:'),
+                    ('V3ProfileSelectionEvidence', 'public struct V3ProfileSelectionEvidence:'))
+    added = True
+    while added:
+        added = False
+        for name, signature in declarations:
+            if name in producer and signature not in producer:
+                producer += '\n' + module.declaration(support_text, signature) + '\n'
+                added = True
     producer += '\n' + module.declaration(ss_app, 'enum V3HeadlessPairingFailure {')
     producer += '\n' + (SS / 'tests/refresh_failure/pipeline_harness.swift').read_text()
     producer += r'''
@@ -49,8 +66,7 @@ def generate_sources():
  }
 }
 '''
-    support_path = ROOT / 'SideStoreSupport/SideStore.swift'
-    consumer = module.common(support_path.read_text()) + r'''
+    consumer = module.common(support_text) + r'''
 @main struct ConsumePostDispatch {
  static func main() throws {
   let input = try Data(contentsOf:URL(fileURLWithPath:CommandLine.arguments[1]))
@@ -85,6 +101,8 @@ def generate_sources():
  }
 }
 '''
+    evidence = module.declaration(support_text, 'public struct V3ProfileSelectionEvidence:')
+    assert evidence in producer and evidence in consumer, 'profile selection evidence closure differs'
     inputs = list(inputs.values()) + [SS / 'tests/refresh_failure/pipeline_harness.swift', support_path, Path(__file__)]
     return producer, consumer, {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
 
