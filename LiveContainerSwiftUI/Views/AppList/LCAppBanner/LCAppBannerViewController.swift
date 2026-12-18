@@ -184,19 +184,6 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
             })
         }
 
-        // Multitask Toggle
-        if #available(iOS 16.0, *) {
-            let shouldLaunchInMultitaskMode = model.shouldLaunchInMultitaskMode
-            sectionChildren.append(UIAction(
-                title: V3Localization.prose(shouldLaunchInMultitaskMode ? "lc.appBanner.run" : "lc.appBanner.multitask"),
-                image: UIImage(systemName: shouldLaunchInMultitaskMode ? "play.fill" : "macwindow.badge.plus")
-            ) { [weak self] _ in
-                Task { [weak self] in
-                    await self?.runApp(multitask: !shouldLaunchInMultitaskMode)
-                }
-            })
-        }
-
         let addToHomeScreenMenu = UIMenu(
             title: V3Localization.prose("lc.appBanner.addToHomeScreen"),
             image: UIImage(systemName: "plus.app"),
