@@ -7326,11 +7326,12 @@ struct V3UnifiedTabs: View {
     @State private var showDirectRecoveryDeviceCheck = false
     private let monitor = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     var body: some View {
-        TabView(selection: $sharedModel.selectedTab) {
-            V3HomeView().tabItem { Label("Home", systemImage: "house.fill") }.tag(LCTabIdentifier.home)
-            LCAppListView().tabItem { Label("Apps", systemImage: "square.stack.3d.up.fill") }.tag(LCTabIdentifier.apps)
-            V3SourcesView().tabItem { Label("Sources", systemImage: "books.vertical") }.tag(LCTabIdentifier.sources)
-            LCSettingsView().tabItem { Label("Settings", systemImage: "gearshape.fill") }.tag(LCTabIdentifier.settings)
+        Group {
+            switch sharedModel.selectedTab {
+            case .home: V3HomeView()
+            case .settings: LCSettingsView()
+            default: LCAppListView()
+            }
         }
         .environmentObject(status)
         .environment(\.v3StatusStore, status)
@@ -10821,22 +10822,12 @@ struct V3AccountSettings: View {
         }
 
         Section("Apps and Data") {
-            link("SideStore Backups", icon: "archivebox") { V3BackupsView().environmentObject(status) }
             link("Installation and Signing Options", icon: "slider.horizontal.3") { V3CustomizationsView().environmentObject(status) }
             Button {
                 status.clearCache()
             } label: {
                 Label("Clear Download Cache", systemImage: "trash")
             }
-        }
-
-        Section("Services") {
-            link("Anisette Servers", icon: "server.rack") { V3AnisetteView().environmentObject(status) }
-            link("SideSign Configuration", icon: "pencil.and.outline") { V3SideSignView().environmentObject(status) }
-            link("SideJIT Server", icon: "bolt.fill") { V3SideJITView().environmentObject(status) }
-            link("Update Channel", icon: "arrow.triangle.merge") { V3ReleaseTrackHostView().environmentObject(status) }
-            setting("Beta updates", "isBetaUpdatesEnabled", icon: "sparkles", state: betaUpdateState)
-            setting("Disable idle timeout", "isIdleTimeoutDisableEnabled", icon: "timer", state: idleTimeoutState)
         }
 
         Section("Diagnostics") {
@@ -18126,21 +18117,6 @@ private struct V3HomeView: View {
                     }
                 }
 
-                Section("About") {
-                    Text("LiveContainer + SideStore unified build")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                    if let url = URL(string: "https://github.com/NRG-Wardog") {
-                        Link(destination: url) {
-                            Label("NRG-Wardog on GitHub", systemImage: "link")
-                        }
-                    }
-                    if let product = Bundle.main.object(forInfoDictionaryKey: "LCProductLine") as? String {
-                        Text(product)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Home")
